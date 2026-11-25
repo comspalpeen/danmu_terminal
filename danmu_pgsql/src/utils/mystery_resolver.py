@@ -160,7 +160,7 @@ class MysteryManResolver:
                         data = resp.json()
                         base_info = data.get('data', {}).get('user_profile', {}).get('base_info', {})
                         
-                        real_uid = str(base_info.get('id_str', ''))
+                        real_uid = str(base_info.get('id_str') or base_info.get('id', ''))
                         
                         if real_uid and real_uid not in ('0', '111111'):
                             resolved_info = {

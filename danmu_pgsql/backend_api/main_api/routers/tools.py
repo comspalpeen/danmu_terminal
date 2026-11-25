@@ -97,17 +97,22 @@ async def _get_room_context(sec_uid: str, room_id: str) -> Dict:
     return room
 
 
-async def _fetch_gift_rows(room_id: str, anchor_uid: str, start_time: datetime, end_time: datetime, gift_keywords: List[str] | None = None) -> List[Dict]:
+async def _fetch_gift_rows(
+    room_id: str, 
+    anchor_uid: str, 
+    start_time: datetime, 
+    end_time: datetime, 
+    gift_keywords: List[str] | None = None,
+    exclude_keywords: List[str] | None = None  # 新增排除参数
+) -> List[Dict]:
     pool = get_db()
     conditions = [
         "g.room_id = $1",
         "g.send_time IS NOT NULL",
         "g.send_time >= $2",
         "g.send_time <= $3",
-        # 新增条件：to_user_id 等于主播的 user_id，或者为空/NULL (兼容老数据)
         "(g.to_user_id = $4 OR COALESCE(g.to_user_id, '') = '')"
     ]
-    # 参数列表追加 anchor_uid 作为第4个参数
     args: List = [room_id, start_time, end_time, anchor_uid]
     idx = 5
 
@@ -118,6 +123,13 @@ async def _fetch_gift_rows(room_id: str, anchor_uid: str, start_time: datetime, 
             args.append(f"%{keyword}%")
             idx += 1
         conditions.append("(" + " OR ".join(keyword_conditions) + ")")
+
+    # 新增逻辑：排除指定关键词的礼物
+    if exclude_keywords:
+        for keyword in exclude_keywords:
+            conditions.append(f"COALESCE(g.gift_name, '') NOT ILIKE ${idx}")
+            args.append(f"%{keyword}%")
+            idx += 1
 
     sql = f"""
         SELECT
@@ -595,9 +607,16 @@ async def preview_spender_threshold(payload: SpenderThresholdPreviewRequest):
 
     room = await _get_room_context(payload.sec_uid, payload.room_id)
     
-    # 获取主播的 user_id 作为 anchor_uid 传入
     anchor_uid = str(room.get("user_id") or "")
-    rows = await _fetch_gift_rows(payload.room_id, anchor_uid, start_time, end_time)
+    
+    # 传入 exclude_keywords 排除星守护
+    rows = await _fetch_gift_rows(
+        payload.room_id, 
+        anchor_uid, 
+        start_time, 
+        end_time,
+        exclude_keywords=["星守护"]
+    )
     
     preview_rows = _build_spender_preview_rows(rows, payload.min_total_diamond)
 

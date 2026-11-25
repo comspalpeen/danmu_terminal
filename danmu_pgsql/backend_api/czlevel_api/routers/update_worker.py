@@ -9,6 +9,7 @@ if project_root not in sys.path:
 import asyncio
 import time
 import logging
+import re
 
 from backend_api.common.database import (
     init_redis, 
@@ -30,6 +31,7 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger("AsyncWorker")
+PHONE_PATTERN = re.compile(r"^1[3-9]\d{9}$")
 
 async def run_update_worker():
     logger.info("启动队列消费者 Worker...")
@@ -48,12 +50,31 @@ async def run_update_worker():
     
     while True:
         try:
-            tasks = await redis.zpopmax("czlevel:update_queue", count=1)
+            # ====================================================================
+            # 核心修改：只查 P1 分数段 (10000000000 ~ 19999999999) 
+            # 使用 zrevrangebyscore 按分数从大到小排列，拿第1个，实现“后到的优先”
+            # ====================================================================
+            tasks = await redis.zrevrangebyscore(
+                "czlevel:update_queue", 
+                max=19999999999, 
+                min=10000000000, 
+                start=0, 
+                num=1, 
+                withscores=True
+            )
+            
             if not tasks:
                 await asyncio.sleep(5)
                 continue
                 
             target_bytes, score = tasks[0]
+            
+            # 由于查出来的任务没有自动从队列中移除，这里手动删除实现原子抢占
+            # 防止多个 Worker 拿到同一个任务
+            removed = await redis.zrem("czlevel:update_queue", target_bytes)
+            if not removed:
+                continue  # 被其他 Worker 抢走了，继续下一轮
+            
             raw_target = target_bytes.decode() if isinstance(target_bytes, bytes) else target_bytes
             
             # ====================================================================
@@ -79,8 +100,14 @@ async def run_update_worker():
             # 提取真实的值用于后续日志打印和查库
             target = q_val
 
+            # 🚫 过滤手机号：命中 ^1[3-9]\d{9}$ 直接丢弃，不发起任何查询
+            if q_type == "did" and PHONE_PATTERN.match(q_val):
+                logger.info(f"🚫 [过滤手机号] 丢弃 11 位手机号任务: {q_val}")
+                await asyncio.sleep(0.01)
+                continue
+
             # ====================================================================
-            # 2. 检查过期与日志打印（此时 target 变量已安全定义）
+            # 2. 检查过期与日志打印
             # ====================================================================
             enqueue_timestamp = int(score) % 10000000000
             if int(time.time()) - enqueue_timestamp > 259200:
@@ -92,9 +119,9 @@ async def run_update_worker():
                 p2 = await redis.zcount("czlevel:update_queue", 20000000000, 29999999999)
                 p3 = await redis.zcount("czlevel:update_queue", 30000000000, 39999999999)
                 total = p1 + p2 + p3
-                logger.info(f"执行任务: {target} (类型: {q_type}) | 当前剩余: {total} 个 (P1: {p1}, P2: {p2}, P3: {p3})")
+                logger.info(f"执行 P1 任务: {target} (类型: {q_type}) | 当前剩余: P1={p1} (忽略队列还有: P2={p2}, P3={p3}, 汇总={total})")
             except Exception:
-                logger.info(f"执行任务: {target} (类型: {q_type})")
+                logger.info(f"执行 P1 任务: {target} (类型: {q_type})")
 
             # ====================================================================
             # 3. 核心业务与控制闸门

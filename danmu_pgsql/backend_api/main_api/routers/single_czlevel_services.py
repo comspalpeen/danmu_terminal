@@ -22,11 +22,21 @@ UPSERT_USERS_SQL = """
 """
 
 UPSERT_CZFANS_SQL = """
-    INSERT INTO cz_fans (user_id, cz_club_level, last_active_time)
-    VALUES ($1, $2, CURRENT_TIMESTAMP)
+    INSERT INTO cz_fans (user_id, cz_club_level, user_fans_club_status, api_update_time, last_active_time)
+    VALUES ($1, $2, $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
     ON CONFLICT (user_id) DO UPDATE SET
-        cz_club_level    = GREATEST(cz_fans.cz_club_level, EXCLUDED.cz_club_level),
-        last_active_time = CURRENT_TIMESTAMP;
+        cz_club_level         = GREATEST(cz_fans.cz_club_level, EXCLUDED.cz_club_level),
+        user_fans_club_status = EXCLUDED.user_fans_club_status,
+        api_update_time       = CURRENT_TIMESTAMP,
+        last_active_time      = CURRENT_TIMESTAMP;
+"""
+
+MARK_CANCELLED_CZFANS_SQL = """
+    INSERT INTO cz_fans (user_id, cz_club_level, user_fans_club_status, api_update_time)
+    VALUES ($1, 0, 3, CURRENT_TIMESTAMP)
+    ON CONFLICT (user_id) DO UPDATE SET
+        user_fans_club_status = 3,
+        api_update_time       = CURRENT_TIMESTAMP;
 """
 
 def parse_query_target(query_str: str):
@@ -68,12 +78,12 @@ async def get_dynamic_settings(redis) -> dict:
         logger.error(f"❌ 读取动态配置异常: {e}")
     return settings
 
-# 2. 单用户查库 (🛡️ 已修复：支持传真实 user_id 查库)
+# 2. 单用户查库 (🛡️ 已修复：支持传真实 user_id 查库并携带粉丝团状态)
 async def fetch_user_record_from_db(pool, target_sec_uid=None, target_display_id=None, target_user_id=None):
     async with pool.acquire() as conn:
         sql = """
             SELECT u.user_id, u.sec_uid, u.display_id, u.user_name, u.avatar_url,
-                   f.cz_club_level AS raw_cz_level, f.last_active_time
+                   f.cz_club_level AS raw_cz_level, f.user_fans_club_status, f.api_update_time, f.last_active_time
             FROM users u LEFT JOIN cz_fans f ON u.user_id = f.user_id
         """
         if target_sec_uid: return await conn.fetchrow(f"{sql} WHERE u.sec_uid = $1 LIMIT 1", target_sec_uid)
@@ -85,6 +95,7 @@ async def fetch_user_record_from_db(pool, target_sec_uid=None, target_display_id
 def evaluate_business_shields(user_record, query_str: str, target_sec_uid: str, target_display_id: str, enable_zero_shield: bool, active_shield_days: int):
     if not user_record or user_record.get('raw_cz_level') is None: return None
     raw_level = user_record['raw_cz_level']
+    club_status = user_record.get('user_fans_club_status') or 0
     base_resp = {
         "sec_uid":    user_record['sec_uid'] or "",
         "display_id": user_record['display_id'] or target_display_id or query_str,
@@ -93,6 +104,9 @@ def evaluate_business_shields(user_record, query_str: str, target_sec_uid: str, 
         "level":      raw_level,
         "passed":     raw_level >= 12,
     }
+    # 状态 3 或 -1 视为注销账号本地拦截
+    if club_status in (3, -1):
+        return {**base_resp, "source": "database_cancelled_blocked"}
     if raw_level >= 12: return {**base_resp, "source": "database"}
     if enable_zero_shield and raw_level == 0: return {**base_resp, "source": "database_zero_blocked"}
     last_active = user_record.get('last_active_time')
@@ -114,19 +128,20 @@ async def upsert_user_data(pool, latest_data: dict, target_display_id: str):
         latest_data['display_id'] = target_display_id
     user_id = latest_data.get('user_id')
     cz_level = latest_data.get('cz_club_level', 0)
+    club_status = latest_data.get('user_fans_club_status', 0)
     if not user_id: return
     try:
         async with pool.acquire() as conn:
             async with conn.transaction():
                 user_exists = await conn.fetchval("SELECT 1 FROM cz_fans WHERE user_id = $1", user_id)
-                if user_exists or cz_level >= 1:
+                if user_exists or cz_level >= 1 or club_status >= 1:
                     await conn.execute(
                         UPSERT_USERS_SQL, 
                         user_id, latest_data.get('sec_uid', ''), latest_data.get('display_id', ''),
                         latest_data.get('user_name', '未知用户'), latest_data.get('gender', 0), 
                         latest_data.get('pay_grade', 0), latest_data.get('avatar_url', '')
                     )
-                    await conn.execute(UPSERT_CZFANS_SQL, user_id, cz_level)
+                    await conn.execute(UPSERT_CZFANS_SQL, user_id, cz_level, club_status)
     except Exception as e:
         logger.error(f"❌ UPSERT 用户数据失败: {e}")
 
@@ -160,7 +175,7 @@ async def fetch_sec_uid(session: AsyncSession, display_id: str, redis=None) -> s
         
         if sec_uid and redis:
             try: 
-                await redis.setex(cache_key, 432000, sec_uid)
+                await redis.setex(cache_key, 21600, sec_uid)
             except Exception as e:
                 logger.error(f"写入 sec_uid 缓存失败: {e}")
                 
@@ -186,8 +201,26 @@ async def fetch_live_profile(session: AsyncSession, sec_uid: str, user_id: str, 
     try:
         resp = await session.get(url, headers={"Cookie": f"ttwid={ttwid};"}, timeout=5)
         
+        try:
+            res_json = resp.json()
+        except Exception:
+            res_json = {}
+
+        # 检查是否为注销账号 (抖音返回 status_code 20001 / User doesn't exists / 该用户不存在)
+        if (
+            res_json.get("status_code") == 20001
+            or (isinstance(res_json.get("data"), dict) and res_json.get("data", {}).get("message") == "User doesn't exists")
+            or (isinstance(res_json.get("data"), dict) and res_json.get("data", {}).get("prompts") == "该用户不存在")
+        ):
+            logger.info(f"⚠️ 目标账号已注销 [参数: {uid_param}]")
+            return {
+                "is_cancelled": True,
+                "user_fans_club_status": 3,
+                "cz_club_level": 0
+            }
+
         if resp.status_code == 200:
-            profile = resp.json().get("data", {}).get("user_profile", {})
+            profile = res_json.get("data", {}).get("user_profile", {}) if isinstance(res_json.get("data"), dict) else {}
             if profile:
                 b_info = profile.get("base_info", {})
                 
@@ -252,6 +285,11 @@ async def fetch_live_profile(session: AsyncSession, sec_uid: str, user_id: str, 
                 raw_uri = b_info.get("avatar_thumb", {}).get("uri", "") if isinstance(b_info.get("avatar_thumb", {}), dict) else ""
                 avatar_uri = raw_uri.split("/")[-1] if "/" in raw_uri else raw_uri
                 
+                fans_club = profile.get("fans_club", {}) if isinstance(profile.get("fans_club"), dict) else {}
+                fans_club_data = fans_club.get("data", {}) if isinstance(fans_club.get("data"), dict) else {}
+                club_level = fans_club_data.get("level", 0) if isinstance(fans_club_data, dict) else 0
+                club_status = fans_club_data.get("user_fans_club_status", 0) if isinstance(fans_club_data, dict) else 0
+
                 return {
                     "user_id": raw_user_id, 
                     "sec_uid": parsed_sec_uid, 
@@ -259,7 +297,9 @@ async def fetch_live_profile(session: AsyncSession, sec_uid: str, user_id: str, 
                     "user_name": b_info.get("nickname", "未知用户"), 
                     "gender": b_info.get("gender", 0), 
                     "avatar_url": avatar_uri,
-                    "cz_club_level": profile.get("fans_club", {}).get("data", {}).get("level", 0),
+                    "cz_club_level": int(club_level or 0),
+                    "user_fans_club_status": int(club_status or 0),
+                    "is_cancelled": False,
                 }
     except Exception as e:
         logger.error(f"❌ 获取 Profile 失败 [参数: {uid_param}]: {e}")
@@ -268,7 +308,7 @@ async def fetch_live_profile(session: AsyncSession, sec_uid: str, user_id: str, 
 async def cache_czlevel_result(redis, final_res: dict, latest_data: dict, target_sec_uid: str, target_display_id: str):
     if not redis or final_res["level"] >= 12: return
     cache_data = {**final_res, "source": "redis_cache"}
-    expire = 432000 if final_res["level"] < 11 else 43200
+    expire = 216000 if final_res["level"] < 11 else 21600
     try:
         pipe = redis.pipeline()
         cache_payload = json.dumps(cache_data)
@@ -324,10 +364,26 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
             return False, {}
 
         # ====================================================================
-        # 闸门回查：满级拦截与本地盾牌（保持不变）
+        # 闸门回查：满级拦截、注销拦截与本地盾牌
         # ====================================================================
-        user_record = await fetch_user_record_from_db(pool, target_sec_uid=target_sec_uid)
+        user_record = await fetch_user_record_from_db(pool, target_sec_uid, target_display_id, target_user_id)
         if user_record and user_record.get('raw_cz_level') is not None:
+            # 1. 库内已标记注销的用户拦截 (user_fans_club_status in (3, -1))
+            if user_record.get('user_fans_club_status') in (3, -1):
+                final_res = {
+                    "user_id": str(user_record.get('user_id') or target_user_id),
+                    "sec_uid": target_sec_uid or user_record.get('sec_uid') or "",
+                    "display_id": target_display_id or user_record.get('display_id') or "",
+                    "nickname": user_record.get('user_name') or "未知用户",
+                    "avatar": build_avatar_url(user_record.get('avatar_url', '')),
+                    "level": user_record['raw_cz_level'],
+                    "source": "database_cancelled_blocked",
+                    "passed": False,
+                }
+                await cache_czlevel_result(redis, final_res, dict(user_record), target_sec_uid, target_display_id)
+                return True, final_res
+
+            # 2. 满级达标拦截
             if user_record['raw_cz_level'] >= 12:
                 final_res = {
                     "user_id": str(user_record['user_id']), "sec_uid": target_sec_uid,
@@ -341,12 +397,13 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
                 await cache_czlevel_result(redis, final_res, dict(user_record), target_sec_uid, target_display_id)
                 return True, final_res
 
-            query_str = target_display_id or target_sec_uid
+            # 3. 本地防刷盾拦截
+            query_str = target_display_id or target_sec_uid or target_user_id
             shield_result = evaluate_business_shields(
                 user_record, query_str, target_sec_uid, target_display_id,
                 settings["enable_zero_level_shield"], settings["active_shield_days"]
             )
-            if shield_result and shield_result.get("source") in ["database_zero_blocked", "database_recent_blocked"]:
+            if shield_result and shield_result.get("source") in ["database_zero_blocked", "database_recent_blocked", "database_cancelled_blocked"]:
                 await cache_czlevel_result(redis, shield_result, dict(user_record), target_sec_uid, target_display_id)
                 return True, shield_result
 
@@ -356,12 +413,39 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
         ttwid = await get_ttwid(force_refresh=False)
         latest_data = await fetch_live_profile(session, target_sec_uid, target_user_id, ttwid)
         
+        # 仅在非注销且请求失败时尝试换 ttwid 重试
         if not latest_data:
             ttwid = await get_ttwid(force_refresh=True)
             latest_data = await fetch_live_profile(session, target_sec_uid, target_user_id, ttwid)
 
         if not latest_data:
             return False, {}
+
+        # 🎯 账号注销分支处理 (标记为 3)
+        if latest_data.get("is_cancelled") or latest_data.get("user_fans_club_status") in (3, -1):
+            effective_user_id = str(target_user_id or (user_record.get('user_id') if user_record else "")).strip()
+            if effective_user_id:
+                try:
+                    async with pool.acquire() as conn:
+                        await conn.execute(MARK_CANCELLED_CZFANS_SQL, effective_user_id)
+                    logger.info(f"🏷️ [注销标记] 用户 {effective_user_id} 已在 cz_fans 表中标记为注销 (user_fans_club_status=3)")
+                except Exception as e:
+                    logger.error(f"❌ 标记 cz_fans 注销状态失败 [{effective_user_id}]: {e}")
+            else:
+                logger.warning(f"⚠️ 检测到注销账号但未找到 user_id (sec_uid={target_sec_uid}, did={target_display_id})，无法在 cz_fans 标记")
+
+            final_res = {
+                "user_id": effective_user_id,
+                "sec_uid": target_sec_uid or (user_record.get('sec_uid') if user_record else ""),
+                "display_id": target_display_id or (user_record.get('display_id') if user_record else ""),
+                "nickname": user_record.get('user_name', '注销账号') if user_record else "注销账号",
+                "avatar": build_avatar_url(user_record.get('avatar_url', '') if user_record else ""),
+                "level": user_record.get('raw_cz_level', 0) if user_record else 0,
+                "source": "api_cancelled",
+                "passed": False,
+            }
+            await cache_czlevel_result(redis, final_res, latest_data, target_sec_uid, target_display_id)
+            return True, final_res
 
         final_level = latest_data.get('cz_club_level', 0)
         if latest_data.get('user_id'):
