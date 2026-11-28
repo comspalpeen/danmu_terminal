@@ -43,9 +43,11 @@ logger = logging.getLogger("Main")
 recording_tasks = {}
 slot_manager = CookieSlotManager()
 
-async def settle_room(db, room_id, nickname):
+async def settle_room(db, room_id, nickname, gift_processor=None):
     if not room_id: return
     try:
+        if gift_processor and hasattr(gift_processor, 'mystery_resolver'):
+            await gift_processor.mystery_resolver.on_vip_room_stop(room_id)
         status = await db.get_room_live_status(room_id)
         if status == 4: return
         logger.info(f"🛑 [智能结算] 判定直播结束，正在结算: {nickname} ({room_id})")
@@ -202,7 +204,7 @@ async def main():
                                 if not task.done():
                                     task.cancel()
                                     
-                                await settle_room(db, old_room_id, nickname)
+                                await settle_room(db, old_room_id, nickname, gift_processor=gift_processor)
                                 del recording_tasks[anchor_id]
                                 
                                 continue
@@ -217,7 +219,7 @@ async def main():
                     
                         if db_status == 4 or not latest_info:
                             logger.info(f"👋 [确认下播] 任务自然结束: {nickname}")
-                            await settle_room(db, old_room_id, nickname)
+                            await settle_room(db, old_room_id, nickname, gift_processor=gift_processor)
                             del recording_tasks[anchor_id]
                             continue
                     

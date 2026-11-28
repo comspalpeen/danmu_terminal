@@ -13,6 +13,7 @@ type SystemSettingsPayload = {
   enable_zero_level_shield: boolean;
   active_shield_days: number;
   enable_uid_network_fetch: boolean; // 👈 新增
+  inactive_api_shield_days: number;
 };
 
 type SettingsFormState = {
@@ -20,6 +21,7 @@ type SettingsFormState = {
   enable_zero_level_shield: boolean;
   active_shield_days: number | "";
   enable_uid_network_fetch: boolean; // 👈 新增
+  inactive_api_shield_days: number | "";
 };
 
 const DEFAULT_SETTINGS: SystemSettingsPayload = {
@@ -27,6 +29,7 @@ const DEFAULT_SETTINGS: SystemSettingsPayload = {
   enable_zero_level_shield: true,
   active_shield_days: 3,
   enable_uid_network_fetch: true, // 👈 新增默认开启
+  inactive_api_shield_days: 30,
 };
 
 const SINGLE_API_SWITCH_OPTIONS = [
@@ -35,7 +38,7 @@ const SINGLE_API_SWITCH_OPTIONS = [
   { value: 2, title: "2 - 仅转换模式", desc: "只做 display_id → sec_uid 转换，不请求实时等级。" },
 ] as const;
 
-type NumericField = "active_shield_days";
+type NumericField = "active_shield_days" | "inactive_api_shield_days";
 
 export default function AdminSettingsPage() {
   const [authorized, setAuthorized] = useState(false);
@@ -72,6 +75,7 @@ export default function AdminSettingsPage() {
     enable_zero_level_shield: current.enable_zero_level_shield,
     active_shield_days: normalizeNumberField(current.active_shield_days, DEFAULT_SETTINGS.active_shield_days, 0),
     enable_uid_network_fetch: current.enable_uid_network_fetch, // 👈 新增
+    inactive_api_shield_days: normalizeNumberField(current.inactive_api_shield_days, DEFAULT_SETTINGS.inactive_api_shield_days, 0),
   });
 
   const setNumericField = (field: NumericField, value: string) => {
@@ -106,6 +110,7 @@ export default function AdminSettingsPage() {
           active_shield_days: Number.isFinite(data.active_shield_days) ? Math.max(0, Number(data.active_shield_days)) : DEFAULT_SETTINGS.active_shield_days,
           // 👇 新增状态合并
           enable_uid_network_fetch: typeof data.enable_uid_network_fetch === "boolean" ? data.enable_uid_network_fetch : DEFAULT_SETTINGS.enable_uid_network_fetch,
+          inactive_api_shield_days: Number.isFinite(data.inactive_api_shield_days) ? Math.max(0, Number(data.inactive_api_shield_days)) : DEFAULT_SETTINGS.inactive_api_shield_days,
         });
         return true;
       }
@@ -308,6 +313,19 @@ export default function AdminSettingsPage() {
                 className="max-w-xs"
               />
               <p className="text-xs text-muted-foreground">针对 1-10 级的用户，若其上次活跃距今不足设定天数，将拦截并直接返回缓存等级</p>
+            </div>
+
+            <div className="space-y-2">
+              <label className="ml-1 block text-sm font-bold text-foreground">API 长期不活跃拦截天数</label>
+              <Input
+                type="number"
+                min={0}
+                value={settings.inactive_api_shield_days}
+                onChange={(e) => setNumericField("inactive_api_shield_days", e.target.value)}
+                onBlur={() => handleNumericBlur("inactive_api_shield_days", DEFAULT_SETTINGS.inactive_api_shield_days, 0)}
+                className="max-w-xs"
+              />
+              <p className="text-xs text-muted-foreground">当 api_update_time 与 last_active_time 差值大于设定天数（默认 30 天）时，跳过外部 API 查询直接返回数据库结果（设为 0 关闭；任一时间为空时默认允许查询）</p>
             </div>
           </CardContent>
         </Card>

@@ -29,7 +29,7 @@ async def get_cz_author_info():
     except Exception as e:
         raise HTTPException(status_code=500, detail="数据库查询异常")
 @router.get("/api/czlevel")
-async def check_cz_level(request: Request, display_id: str = Query(None)):
+async def check_cz_level(request: Request, display_id: str = Query(None), force: bool = Query(False)):
     # 彻底移除了 user_id 查询参数
     query_str = (display_id or "").strip()
 
@@ -42,6 +42,19 @@ async def check_cz_level(request: Request, display_id: str = Query(None)):
     api_switch = settings["single_api_switch"]
 
     target_sec_uid, target_display_id = parse_query_target(query_str)
+
+    # 强制更新防抖冷却（单目标 10 秒内只允许强刷一次）
+    if force and redis:
+        cd_target = (target_sec_uid or target_display_id or query_str).strip().lower()
+        force_cd_key = f"czlevel:force_cd:{cd_target}"
+        try:
+            locked = await redis.set(force_cd_key, "1", ex=10, nx=True)
+            if not locked:
+                raise HTTPException(status_code=429, detail="强制更新过于频繁，请 10 秒后再试")
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"❌ 强制更新防抖锁异常: {e}")
     
     user_record = None
     try: 
@@ -57,38 +70,50 @@ async def check_cz_level(request: Request, display_id: str = Query(None)):
         if not target_sec_uid: target_sec_uid = user_record.get('sec_uid')
         if not target_display_id: target_display_id = user_record.get('display_id')
 
-    shield_result = evaluate_business_shields(user_record, query_str, target_sec_uid, target_display_id,
-                                              settings["enable_zero_level_shield"], settings["active_shield_days"])
-    if shield_result: 
-        if isinstance(shield_result, dict): shield_result["user_id"] = target_user_id
-        return shield_result
+    if not force:
+        shield_result = evaluate_business_shields(
+            user_record,
+            query_str,
+            target_sec_uid,
+            target_display_id,
+            settings["enable_zero_level_shield"],
+            settings["active_shield_days"],
+            settings["inactive_api_shield_days"],
+        )
+        if shield_result: 
+            if isinstance(shield_result, dict): shield_result["user_id"] = target_user_id
+            return shield_result
 
-    if api_switch == 0:
-        raw_level = user_record['raw_cz_level'] if user_record else None
-        return {
-            "user_id": target_user_id, "sec_uid": user_record['sec_uid'] if user_record else (target_sec_uid or ""),
-            "display_id": target_display_id or query_str, "nickname": user_record['user_name'] if user_record else "未知用户",
-            "avatar": build_avatar_url(user_record['avatar_url']) if user_record else "", "level": raw_level if raw_level is not None else 0,
-            "source": "database_only", "passed": (raw_level or 0) >= 12,
-        }
+        if api_switch == 0:
+            raw_level = user_record['raw_cz_level'] if user_record else None
+            club_status = user_record.get('user_fans_club_status') if user_record else 0
+            eff_level = 0 if club_status in (3, -1) else (raw_level if raw_level is not None else 0)
+            return {
+                "user_id": target_user_id, "sec_uid": user_record['sec_uid'] if user_record else (target_sec_uid or ""),
+                "display_id": target_display_id or query_str, "nickname": user_record['user_name'] if user_record else "未知用户",
+                "avatar": build_avatar_url(user_record['avatar_url']) if user_record else "", "level": eff_level,
+                "source": "database_only", "passed": eff_level >= 12,
+            }
 
-    # ==========================================
-    # 之前修复过的 Redis 缓存读取逻辑
-    # ==========================================
-    if redis:
-        try:
-            cached_val = None
-            if target_sec_uid:
-                cached_val = await redis.get(f"czlevel:cache:{target_sec_uid}")
-            if not cached_val and target_display_id:
-                cached_val = await redis.get(f"czlevel:cache:{target_display_id}")
-            if cached_val: 
-                return json.loads(cached_val)
-        except Exception as e: 
-            logger.error(f"❌ 读取 Redis 缓存异常: {e}")
+        # ==========================================
+        # 之前修复过的 Redis 缓存读取逻辑
+        # ==========================================
+        if redis:
+            try:
+                cached_val = None
+                if target_sec_uid:
+                    cached_val = await redis.get(f"czlevel:cache:{target_sec_uid}")
+                if not cached_val and target_display_id:
+                    cached_val = await redis.get(f"czlevel:cache:{target_display_id}")
+                if cached_val: 
+                    return json.loads(cached_val)
+            except Exception as e: 
+                logger.error(f"❌ 读取 Redis 缓存异常: {e}")
 
-    # 缓存未命中，继续执行网络爬取
-    success, final_res = await execute_network_update(pool, redis, target_sec_uid, target_display_id, target_user_id)
+    # 缓存未命中或强制更新，执行网络爬取
+    success, final_res = await execute_network_update(
+        pool, redis, target_sec_uid, target_display_id, target_user_id, force=force
+    )
     if success and final_res: return final_res
         
     return {

@@ -18,6 +18,83 @@ logger = logging.getLogger("RadarScan")
 logger.setLevel(logging.INFO)
 
 router = APIRouter(tags=["tools_high_level"])
+
+DOU_CACHE_TTL = 86400 * 5
+
+def _is_dou_nickname(name: str) -> bool:
+    """零正则 O(1) 判断 dou + 7位数字 (经实测 club_user_list 中 dou 用户无独立布尔标记)"""
+    return bool(name) and len(name) == 10 and name[:3].lower() == "dou" and name[3:].isdigit()
+
+async def _sync_dou_users_to_db_and_redis(pool, redis, dou_map: dict, source: str = "club_scan") -> int:
+    """批量写入 dou_alias_map 并同步刷新 Redis 热缓存 (带 users.pay_grade 补全)"""
+    if not dou_map:
+        return 0
+    # 按 user_id 去重，确保同一用户只保留本次最新 dou_name
+    by_uid = {str(d["user_id"]): d for d in dou_map.values() if d.get("user_id")}
+    upsert_dou_sql = """
+        INSERT INTO dou_alias_map (dou_name, user_id, sec_uid, display_id, pay_grade, cz_club_level, source)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (user_id) DO UPDATE SET
+            dou_name = EXCLUDED.dou_name,
+            sec_uid = CASE WHEN EXCLUDED.sec_uid != '' THEN EXCLUDED.sec_uid ELSE dou_alias_map.sec_uid END,
+            display_id = CASE WHEN EXCLUDED.display_id != '' THEN EXCLUDED.display_id ELSE dou_alias_map.display_id END,
+            pay_grade = GREATEST(dou_alias_map.pay_grade, EXCLUDED.pay_grade),
+            cz_club_level = GREATEST(dou_alias_map.cz_club_level, EXCLUDED.cz_club_level),
+            source = EXCLUDED.source,
+            updated_at = CURRENT_TIMESTAMP
+    """
+    dou_args = [
+        (
+            d["dou_name"], str(d["user_id"]), d["sec_uid"], d["display_id"],
+            int(d.get("pay_grade") or 0), int(d.get("club_level") or 0), source
+        )
+        for d in by_uid.values()
+    ]
+    uids = list(by_uid.keys())
+    new_names = {d["dou_name"] for d in by_uid.values()}
+    async with pool.acquire() as conn:
+        old_rows = await conn.fetch("SELECT dou_name FROM dou_alias_map WHERE user_id = ANY($1::text[])", uids)
+        affected_names = list(new_names | {r["dou_name"] for r in old_rows})
+        async with conn.transaction():
+            await conn.executemany(upsert_dou_sql, dou_args)
+            await conn.execute(
+                """
+                UPDATE dou_alias_map d
+                SET pay_grade = GREATEST(d.pay_grade, COALESCE(u.pay_grade, 0))
+                FROM users u
+                WHERE d.user_id = u.user_id AND d.user_id = ANY($1::text[]) AND u.pay_grade > d.pay_grade
+                """,
+                uids
+            )
+        rows = await conn.fetch(
+            """
+            SELECT dou_name, user_id, sec_uid, display_id, pay_grade, cz_club_level
+            FROM dou_alias_map
+            WHERE dou_name = ANY($1::text[])
+            """,
+            affected_names
+        )
+
+    grouped = {}
+    for r in rows:
+        grouped.setdefault(r["dou_name"], []).append({
+            "id": str(r["user_id"]),
+            "sec_uid": r["sec_uid"] or "",
+            "display_id": r["display_id"] or "",
+            "pay_grade": int(r["pay_grade"] or 0),
+            "cz_club_level": int(r["cz_club_level"] or 0),
+        })
+    if redis and affected_names:
+        pipe = redis.pipeline()
+        for dname in affected_names:
+            cands = grouped.get(dname)
+            if cands:
+                pipe.setex(f"mystery:dou:{dname}", DOU_CACHE_TTL, json.dumps(cands))
+            else:
+                pipe.delete(f"mystery:dou:{dname}")
+        await pipe.execute()
+    return len(dou_args)
+
 def render_fans_html(fans: List[dict], title: str) -> str:
     level_counts = {20: 0, 19: 0, 18: 0, 17: 0, 16: 0}
     for f in fans:
@@ -146,7 +223,8 @@ async def fetch_douyin_fans_task(task_id: str):
             "count": "150"
         }
 
-        collected_users = []
+        collected_users = {}
+        collected_dou_users = {}
         stop_offset = [float('inf')]
         
         async def fetch_single_offset(session, offset):
@@ -192,43 +270,50 @@ async def fetch_douyin_fans_task(task_id: str):
                         # 3. 取最大值作为最终判断标准，解决接口数据不一致问题
                         true_level = max(outer_level, inner_level)
                         
+                        user_id = user_info.get("id_str", "")
+                        if not user_id or user_id == "111111":
+                            continue
+
+                        nickname = user_info.get("nickname", "未知")
+                        pay_grade = user_info.get("pay_grade", {}).get("level", 0)
+                        if pay_grade == 0:
+                            badges = user_info.get("badge_image_list_v2") or user_info.get("badge_image_list") or []
+                            for badge in badges:
+                                if badge.get("image_type") == 1:
+                                    pay_grade = badge.get("content", {}).get("level", 0)
+                                    break
+
+                        # 顺手收集所有路过的 douXXXXXXX 用户到全局匿名映射池 (不限 16 级)
+                        if _is_dou_nickname(nickname):
+                            dkey = f"{nickname.lower()}:{user_id}"
+                            collected_dou_users[dkey] = {
+                                "dou_name": nickname.lower(),
+                                "user_id": user_id,
+                                "sec_uid": user_info.get("sec_uid", ""),
+                                "display_id": user_info.get("display_id", ""),
+                                "pay_grade": pay_grade,
+                                "club_level": true_level,
+                            }
+
                         if 16 <= true_level <= 20:
-                            page_has_high_level = True # 只要发现一个，当前页就被标记为有价值
-                            
-                            user_id = user_info.get("id_str", "")
-                            # 过滤无效/掩码ID
-                            if not user_id or user_id == "111111": 
-                                continue
-                                
+                            page_has_high_level = True
                             avatar_url = ""
                             url_list = user_info.get("avatar_thumb", {}).get("url_list", [])
                             if url_list: avatar_url = url_list[0]
-                            
-                            pay_grade = user_info.get("pay_grade", {}).get("level", 0)
-                            if pay_grade == 0:
-                                badges = user_info.get("badge_image_list_v2") or user_info.get("badge_image_list") or []
-                                for badge in badges:
-                                    if badge.get("image_type") == 1:
-                                        pay_grade = badge.get("content", {}).get("level", 0)
-                                        break
-                                        
-                            collected_users.append({
+                            collected_users[user_id] = {
                                 "user_id": user_id, "sec_uid": user_info.get("sec_uid", ""),
-                                "display_id": user_info.get("display_id", ""), "nickname": user_info.get("nickname", "未知"),
-                                "avatar_url": avatar_url, "club_level": true_level, # 存入真实等级
+                                "display_id": user_info.get("display_id", ""), "nickname": nickname,
+                                "avatar_url": avatar_url, "club_level": true_level,
                                 "intimacy": fansclub_info.get("intimacy", 0), "participate_time": fansclub_info.get("participate_time", 0),
                                 "pay_grade": pay_grade
-                            })
-                        
-                        # 注意：这里去掉了原来的 elif fans_level <= 15 然后 break 的逻辑
-                        # 强制让程序遍历完当前这 20 个人，防止漏掉乱序的 16 级
-                    
-                    # 4. 整页遍历结束后，进行水位线判定
+                            }
+
+                    # 4. 整页遍历结束后，进行水位线判定并成功退出重试循环
                     if not page_has_high_level:
                         if offset < stop_offset[0]:
                             stop_offset[0] = offset
                             await update_progress(f"🛑 游标 {offset} 连续未发现 16 级用户，触碰低价值水位线，准备停止深层探测...")
-                        return # 结束当前游标的探测，并且由于 stop_offset 被更新，后续的大于该游标的任务也会自动取消
+                    return
                 except Exception as e:
                     logger.debug(f"[{task_id}] 网络异常 offset={offset}: {e}")
                     await asyncio.sleep(2 * attempt)
@@ -269,10 +354,11 @@ async def fetch_douyin_fans_task(task_id: str):
                 updated_at = CURRENT_TIMESTAMP
         """
         
+        user_list_final = list(collected_users.values())
         args = [
             (f["user_id"], f["sec_uid"], f["display_id"], f["nickname"], f["avatar_url"], 
              f["club_level"], f["intimacy"], f["participate_time"], f["pay_grade"])
-            for f in collected_users
+            for f in user_list_final
         ]
 
         # 2. 准备 cz_fans 简表更新的 SQL 和参数
@@ -282,15 +368,19 @@ async def fetch_douyin_fans_task(task_id: str):
             ON CONFLICT (user_id) DO UPDATE SET
                 cz_club_level = GREATEST(cz_fans.cz_club_level, EXCLUDED.cz_club_level)
         """
-        cz_fans_args = [(f["user_id"], f["club_level"]) for f in collected_users]
+        cz_fans_args = [(f["user_id"], f["club_level"]) for f in user_list_final]
 
         # 3. 开启事务，同时写入两张表
         async with pool.acquire() as conn:
-            async with conn.transaction(): # 开启事务，确保两张表要么同时成功，要么同时失败
+            async with conn.transaction():
                 await conn.executemany(upsert_sql, args)
                 await conn.executemany(upsert_cz_fans_sql, cz_fans_args)
                 
-            logger.info(f"[{task_id}] 💾 数据库同步完成: 已更新高等级详情并同步至 cz_fans 表。")
+            logger.info(f"[{task_id}] 💾 数据库同步完成: 已更新 {len(args)} 位高等级详情并同步至 cz_fans 表。")
+
+        if collected_dou_users:
+            dou_synced = await _sync_dou_users_to_db_and_redis(pool, redis, collected_dou_users, source="club_scan")
+            logger.info(f"[{task_id}] 🕵️ 顺手同步 {dou_synced} 条 douXXXXXXX 别名映射到全局缓存。")
             
         await redis.setex(f"scan_task:{task_id}", 3600, json.dumps({
             "status": "completed", 
@@ -393,3 +483,128 @@ async def export_all_fans():
         content=html_content,
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename_encoded}"}
     )
+
+async def fetch_deep_dou_alias_task(task_id: str, max_offset: int = 9200):
+    """深度扫描粉丝团列表 (动态缩减 count 逼近 8000~9000 临界)，全量提取 douXXXXXXX -> 真实身份映射"""
+    redis = get_redis()
+    pool = get_db()
+
+    async def update_progress(msg: str):
+        logger.info(f"[DeepDou:{task_id}] {msg}")
+        await redis.setex(f"scan_task:{task_id}", 3600, json.dumps({
+            "status": "processing",
+            "message": msg
+        }).decode("utf-8"))
+
+    try:
+        async with pool.acquire() as conn:
+            cookie_record = await conn.fetchrow(
+                "SELECT cookie FROM settings_cookies WHERE status = 'valid' ORDER BY updated_at DESC LIMIT 1"
+            )
+        if not cookie_record or not cookie_record["cookie"]:
+            await redis.setex(f"scan_task:{task_id}", 3600, json.dumps({"status": "failed", "message": "无有效 Cookie"}).decode("utf-8"))
+            return
+
+        url = "https://webcast.amemv.com/webcast/fansclub/club_user_list/"
+        headers = {"Cookie": cookie_record["cookie"]}
+        base_params = {
+            "aid": "6383", "app_name": "douyin_web", "live_id": "1", "device_platform": "web",
+            "sec_anchor_id": "MS4wLjABAAAA58AFQVygQ3MfiCpOXp-RTUqdyHY-oVSJQHsyWhg4S78",
+        }
+
+        collected_dou = {}
+        offset = 0
+        count_steps = [150, 100, 50, 20, 10]
+        step_idx = 0
+        scanned_users = 0
+        min_level_seen = 20
+
+        connector = aiohttp.TCPConnector(limit=6)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            while offset < max_offset and step_idx < len(count_steps):
+                cur_count = count_steps[step_idx]
+                got_list = None
+                for attempt in range(1, 7):
+                    params = {**base_params, "offset": str(offset), "count": str(cur_count)}
+                    try:
+                        async with session.get(url, headers=headers, params=params, timeout=10) as resp:
+                            if resp.status != 200:
+                                await asyncio.sleep(0.8 * attempt)
+                                continue
+                            j = await resp.json(content_type=None)
+                        ul = (j.get("data") or {}).get("club_user_list") or []
+                        if not ul:
+                            await asyncio.sleep(0.6 * attempt)
+                            continue
+                        # 掩码风控检测
+                        masked = any(
+                            "***" in (it.get("user_info") or {}).get("nickname", "")
+                            and "111111" in (it.get("user_info") or {}).get("display_id", "")
+                            for it in ul
+                        )
+                        if masked:
+                            await asyncio.sleep(1.5 * attempt)
+                            continue
+                        got_list = ul
+                        break
+                    except Exception:
+                        await asyncio.sleep(1.0 * attempt)
+
+                if not got_list:
+                    # 到达当前 count 的分页临界点，缩小 count 继续探测极限
+                    step_idx += 1
+                    if step_idx < len(count_steps):
+                        await update_progress(f"📉 offset={offset} 触及 count={cur_count} 临界，降档至 count={count_steps[step_idx]} 继续推进...")
+                    continue
+
+                for item in got_list:
+                    ui = item.get("user_info") or {}
+                    fi = item.get("user_fansclub_info") or {}
+                    uid = ui.get("id_str", "")
+                    if not uid or uid == "111111":
+                        continue
+                    scanned_users += 1
+                    lvl = max(int(fi.get("level") or 0), int(((ui.get("fans_club") or {}).get("data") or {}).get("level") or 0))
+                    if lvl > 0 and lvl < min_level_seen:
+                        min_level_seen = lvl
+                    nn = ui.get("nickname") or ""
+                    if _is_dou_nickname(nn):
+                        pg = int((ui.get("pay_grade") or {}).get("level") or 0)
+                        if pg == 0:
+                            for b in (ui.get("badge_image_list_v2") or ui.get("badge_image_list") or []):
+                                if b.get("image_type") == 1:
+                                    pg = int((b.get("content") or {}).get("level") or 0)
+                                    break
+                        collected_dou[f"{nn.lower()}:{uid}"] = {
+                            "dou_name": nn.lower(),
+                            "user_id": uid,
+                            "sec_uid": ui.get("sec_uid", ""),
+                            "display_id": ui.get("display_id", ""),
+                            "pay_grade": pg,
+                            "club_level": lvl,
+                        }
+
+                offset += len(got_list)
+                if scanned_users % 1500 < cur_count:
+                    await update_progress(
+                        f"🔎 已深扫 {offset} 名 (最低 Lv.{min_level_seen} | 当前 count={cur_count})，捕获 dou 用户 {len(collected_dou)} 人"
+                    )
+
+        synced = await _sync_dou_users_to_db_and_redis(pool, redis, collected_dou, source="club_deep_scan")
+        await redis.setex(f"scan_task:{task_id}", 3600, json.dumps({
+            "status": "completed",
+            "message": f"深度扫描完成: 覆盖 {offset} 名 (最低 Lv.{min_level_seen})，同步 {synced} 位 douXXXXXXX 用户到全局映射"
+        }).decode("utf-8"))
+    except Exception as e:
+        logger.error(f"[DeepDou:{task_id}] 深度扫描失败: {e}")
+        await redis.setex(f"scan_task:{task_id}", 3600, json.dumps({"status": "failed", "message": str(e)}).decode("utf-8"))
+
+
+@router.post("/api/tools/high-level/scan-dou/start")
+async def start_deep_dou_scan_task(background_tasks: BackgroundTasks):
+    """启动自适应 count 深度扫描 (约 8000~9000 名)，全量同步 douXXXXXXX 匿名映射到全局缓存"""
+    task_id = str(uuid.uuid4())
+    redis = get_redis()
+    await redis.setex(f"scan_task:{task_id}", 3600, json.dumps({"status": "processing"}).decode("utf-8"))
+    background_tasks.add_task(fetch_deep_dou_alias_task, task_id)
+    return {"task_id": task_id, "message": "深度 dou 别名扫描任务已启动"}

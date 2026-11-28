@@ -59,13 +59,18 @@ async def redis_batch_pusher_worker(get_redis_func, delay_seconds: float = 30.0,
                 logger.error("❌ Worker 获取 Redis 连接失败")
                 continue
 
-            # 2. 去重 & 准备 Pipeline 锁校验
-            # 格式化 target，例如 "sec:xxx"
+            # 2. 去重 & 仅保留 P1（11级与0级），P2/P3 直接丢弃
             formatted_items = {}
             for target, current_level, q_type in items:
+                level_val = current_level if current_level is not None else 0
+                if level_val not in (0, 11):
+                    continue
                 fmt_target = f"{q_type}:{target}" if q_type else target
                 # 同一次 Batch 如果有重复，保留最新的 current_level
-                formatted_items[fmt_target] = current_level
+                formatted_items[fmt_target] = level_val
+
+            if not formatted_items:
+                continue
 
             # 3. 使用 Pipeline 批量获取/设置 SETNX 冷却锁
             pipe = redis.pipeline()
@@ -82,18 +87,8 @@ async def redis_batch_pusher_worker(get_redis_func, delay_seconds: float = 30.0,
             now = int(time.time())
 
             for fmt_target, is_locked in zip(fmt_targets, lock_results):
-                if is_locked:  # SETNX 成功才入队
-                    level = formatted_items[fmt_target]
-                    level = level if level is not None else 0
-
-                    if level == 11 or level == 0:
-                        priority = 1
-                    elif 8 <= level <= 10:
-                        priority = 2
-                    else:
-                        priority = 3
-
-                    score = (priority * 10000000000) + now
+                if is_locked:  # SETNX 成功才入队（仅 P1）
+                    score = 10000000000 + now
                     zadd_mapping[fmt_target] = score
 
             # 5. 批量打包一次性发送给 Redis ZADD
@@ -253,7 +248,8 @@ async def fetch_users_batch_from_db(pool, display_ids: list = None, user_ids: li
         if display_ids:
             args.append(display_ids)
             sub_queries.append(f"""
-                SELECT u.user_id, u.sec_uid, u.display_id, u.user_name, u.avatar_url, f.cz_club_level AS raw_cz_level
+                SELECT u.user_id, u.sec_uid, u.display_id, u.user_name, u.avatar_url,
+                       CASE WHEN f.user_fans_club_status = 3 THEN 0 ELSE f.cz_club_level END AS raw_cz_level
                 FROM users u 
                 LEFT JOIN cz_fans f ON u.user_id = f.user_id
                 WHERE u.display_id = ANY(${len(args)}::citext[])
@@ -264,7 +260,8 @@ async def fetch_users_batch_from_db(pool, display_ids: list = None, user_ids: li
             args.append(user_ids)
             # 💡 提示：如果数据库里的 user_id 实际是 bigint，请将 ::varchar[] 改为 ::bigint[]
             sub_queries.append(f"""
-                SELECT u.user_id, u.sec_uid, u.display_id, u.user_name, u.avatar_url, f.cz_club_level AS raw_cz_level
+                SELECT u.user_id, u.sec_uid, u.display_id, u.user_name, u.avatar_url,
+                       CASE WHEN f.user_fans_club_status = 3 THEN 0 ELSE f.cz_club_level END AS raw_cz_level
                 FROM users u 
                 LEFT JOIN cz_fans f ON u.user_id = f.user_id
                 WHERE u.user_id = ANY(${len(args)}::varchar[])
@@ -290,6 +287,10 @@ async def fetch_users_batch_from_db(pool, display_ids: list = None, user_ids: li
 async def push_to_update_queue(redis, target: str, current_level: int, q_type: str = ""):
     if not redis or not target: 
         return
+
+    level = current_level if current_level is not None else 0
+    if level not in (0, 11):
+        return
     
     # 组合带类型的 target，例如 "uid:12345" 或 "did:67890"
     formatted_target = f"{q_type}:{target}" if q_type else target
@@ -306,15 +307,7 @@ async def push_to_update_queue(redis, target: str, current_level: int, q_type: s
         logger.error(f"❌ 冷却锁判断异常 [{formatted_target}]: {e}")
         pass 
     
-    level = current_level if current_level is not None else 0
-    if level == 11 or level == 0:
-        priority = 1  
-    elif 8 <= level <= 10:
-        priority = 2  
-    else:
-        priority = 3  
-        
-    score = (priority * 10000000000) + int(time.time())
+    score = 10000000000 + int(time.time())
     
     try:
         # 入队时使用 formatted_target

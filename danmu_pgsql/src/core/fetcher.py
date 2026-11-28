@@ -112,6 +112,14 @@ class AsyncDouyinLiveWebFetcher:
                 anchor_id=self.anchor_id
             )
 
+            if self.gift_processor and hasattr(self.gift_processor, 'mystery_resolver'):
+                await self.gift_processor.mystery_resolver.on_vip_room_start(
+                    room_id=self.current_room_id,
+                    anchor_id=self.anchor_id,
+                    sec_anchor_id=self.initial_state.get('sec_uid', ''),
+                    assigned_cookie=self.assigned_cookie or '',
+                )
+
             connected_once = await self._connectWebSocket()
             
             if connected_once and self.running:

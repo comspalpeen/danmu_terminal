@@ -12,29 +12,59 @@ UPSERT_USERS_SQL = """
     INSERT INTO users (user_id, sec_uid, display_id, user_name, gender, pay_grade, avatar_url)
     VALUES ($1, $2, $3, $4, $5, $6, $7)
     ON CONFLICT (user_id) DO UPDATE SET
-        sec_uid      = CASE WHEN EXCLUDED.sec_uid != '' THEN EXCLUDED.sec_uid ELSE users.sec_uid END,
-        display_id   = CASE WHEN EXCLUDED.display_id != '' THEN EXCLUDED.display_id ELSE users.display_id END,
-        user_name    = EXCLUDED.user_name,
-        gender       = EXCLUDED.gender,
+        sec_uid      = CASE WHEN EXCLUDED.sec_uid != '' AND EXCLUDED.sec_uid != '111111' THEN EXCLUDED.sec_uid ELSE users.sec_uid END,
+        display_id   = CASE WHEN EXCLUDED.display_id != '' AND EXCLUDED.display_id != '111111' THEN EXCLUDED.display_id ELSE users.display_id END,
+        user_name    = CASE
+            WHEN EXCLUDED.user_name IS NULL OR EXCLUDED.user_name = '' THEN users.user_name
+            WHEN (EXCLUDED.user_name LIKE '神秘人%' OR EXCLUDED.user_name ~* '^dou[0-9]{7}$')
+                 AND users.user_name IS NOT NULL AND users.user_name != '' THEN users.user_name
+            ELSE EXCLUDED.user_name
+        END,
+        gender       = CASE WHEN EXCLUDED.gender != 0 THEN EXCLUDED.gender ELSE users.gender END,
         pay_grade    = GREATEST(users.pay_grade, EXCLUDED.pay_grade),
-        avatar_url   = EXCLUDED.avatar_url,
+        avatar_url   = CASE
+            WHEN EXCLUDED.avatar_url IS NULL OR EXCLUDED.avatar_url = '' THEN users.avatar_url
+            WHEN (
+                EXCLUDED.user_name LIKE '神秘人%'
+                OR EXCLUDED.user_name ~* '^dou[0-9]{7}$'
+                OR EXCLUDED.avatar_url ILIKE '%mystery%'
+                OR EXCLUDED.avatar_url ILIKE '%mosaic-legacy%'
+            ) AND users.avatar_url IS NOT NULL AND users.avatar_url != '' THEN users.avatar_url
+            ELSE EXCLUDED.avatar_url
+        END,
         updated_at   = CURRENT_TIMESTAMP;
+"""
+
+UPSERT_DOU_ALIAS_SQL = """
+    INSERT INTO dou_alias_map (dou_name, user_id, sec_uid, display_id, pay_grade, cz_club_level, source)
+    VALUES ($1, $2, $3, $4, $5, $6, 'czlevel_api')
+    ON CONFLICT (user_id) DO UPDATE SET
+        dou_name = EXCLUDED.dou_name,
+        sec_uid = CASE WHEN EXCLUDED.sec_uid != '' THEN EXCLUDED.sec_uid ELSE dou_alias_map.sec_uid END,
+        display_id = CASE WHEN EXCLUDED.display_id != '' THEN EXCLUDED.display_id ELSE dou_alias_map.display_id END,
+        pay_grade = GREATEST(dou_alias_map.pay_grade, EXCLUDED.pay_grade),
+        cz_club_level = GREATEST(dou_alias_map.cz_club_level, EXCLUDED.cz_club_level),
+        source = 'czlevel_api',
+        updated_at = CURRENT_TIMESTAMP;
 """
 
 UPSERT_CZFANS_SQL = """
     INSERT INTO cz_fans (user_id, cz_club_level, user_fans_club_status, api_update_time, last_active_time)
-    VALUES ($1, $2, $3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+    VALUES ($1, CASE WHEN $3 = 3 THEN 0 ELSE $2 END, $3, CURRENT_TIMESTAMP, NULL)
     ON CONFLICT (user_id) DO UPDATE SET
-        cz_club_level         = GREATEST(cz_fans.cz_club_level, EXCLUDED.cz_club_level),
+        cz_club_level         = CASE
+            WHEN EXCLUDED.user_fans_club_status = 3 THEN 0
+            ELSE GREATEST(cz_fans.cz_club_level, EXCLUDED.cz_club_level)
+        END,
         user_fans_club_status = EXCLUDED.user_fans_club_status,
-        api_update_time       = CURRENT_TIMESTAMP,
-        last_active_time      = CURRENT_TIMESTAMP;
+        api_update_time       = CURRENT_TIMESTAMP;
 """
 
 MARK_CANCELLED_CZFANS_SQL = """
-    INSERT INTO cz_fans (user_id, cz_club_level, user_fans_club_status, api_update_time)
-    VALUES ($1, 0, 3, CURRENT_TIMESTAMP)
+    INSERT INTO cz_fans (user_id, cz_club_level, user_fans_club_status, api_update_time, last_active_time)
+    VALUES ($1, 0, 3, CURRENT_TIMESTAMP, NULL)
     ON CONFLICT (user_id) DO UPDATE SET
+        cz_club_level         = 0,
         user_fans_club_status = 3,
         api_update_time       = CURRENT_TIMESTAMP;
 """
@@ -57,7 +87,8 @@ async def get_dynamic_settings(redis) -> dict:
         "single_api_switch": 1, 
         "enable_zero_level_shield": True, 
         "active_shield_days": 3,
-        "enable_uid_network_fetch": True  # 默认允许
+        "enable_uid_network_fetch": True,  # 默认允许
+        "inactive_api_shield_days": 30,
     }
     if not redis: return settings
     try:
@@ -67,6 +98,7 @@ async def get_dynamic_settings(redis) -> dict:
         pipe.get("setting:active_shield_days")
         pipe.get("setting:czlevel_api_switch")
         pipe.get("setting:enable_uid_network_fetch") # 👈 修复：从 Redis 读取
+        pipe.get("setting:inactive_api_shield_days")
         results = await pipe.execute()
         
         legacy_api_switch = _to_int(results[3], settings["single_api_switch"])
@@ -74,6 +106,7 @@ async def get_dynamic_settings(redis) -> dict:
         settings["enable_zero_level_shield"] = _to_bool(results[1], settings["enable_zero_level_shield"])
         settings["active_shield_days"] = _to_int(results[2], settings["active_shield_days"])
         settings["enable_uid_network_fetch"] = _to_bool(results[4], settings["enable_uid_network_fetch"]) # 👈 修复：正确赋值
+        settings["inactive_api_shield_days"] = _to_int(results[5], settings["inactive_api_shield_days"])
     except Exception as e:
         logger.error(f"❌ 读取动态配置异常: {e}")
     return settings
@@ -92,7 +125,15 @@ async def fetch_user_record_from_db(pool, target_sec_uid=None, target_display_id
     return None
 
 # 3. 业务防刷盾
-def evaluate_business_shields(user_record, query_str: str, target_sec_uid: str, target_display_id: str, enable_zero_shield: bool, active_shield_days: int):
+def evaluate_business_shields(
+    user_record,
+    query_str: str,
+    target_sec_uid: str,
+    target_display_id: str,
+    enable_zero_shield: bool,
+    active_shield_days: int,
+    inactive_api_shield_days: int = 30,
+):
     if not user_record or user_record.get('raw_cz_level') is None: return None
     raw_level = user_record['raw_cz_level']
     club_status = user_record.get('user_fans_club_status') or 0
@@ -104,12 +145,23 @@ def evaluate_business_shields(user_record, query_str: str, target_sec_uid: str, 
         "level":      raw_level,
         "passed":     raw_level >= 12,
     }
-    # 状态 3 或 -1 视为注销账号本地拦截
+    # 状态 3 或 -1 视为注销账号本地拦截，等级归 0
     if club_status in (3, -1):
-        return {**base_resp, "source": "database_cancelled_blocked"}
+        return {**base_resp, "level": 0, "passed": False, "source": "database_cancelled_blocked"}
     if raw_level >= 12: return {**base_resp, "source": "database"}
     if enable_zero_shield and raw_level == 0: return {**base_resp, "source": "database_zero_blocked"}
+
+    # api_update_time - last_active_time > N 天拦截（任一为空均视为可查）
+    api_update_time = user_record.get('api_update_time')
     last_active = user_record.get('last_active_time')
+    if (
+        inactive_api_shield_days > 0
+        and api_update_time is not None
+        and last_active is not None
+        and (api_update_time - last_active).total_seconds() > inactive_api_shield_days * 86400
+    ):
+        return {**base_resp, "source": "database_inactive_api_blocked"}
+
     if (active_shield_days > 0 and 0 < raw_level <= 10 and last_active and 
         (datetime.now() - last_active).days < active_shield_days):
         return {**base_resp, "source": "database_recent_blocked"}
@@ -142,14 +194,23 @@ async def upsert_user_data(pool, latest_data: dict, target_display_id: str):
                         latest_data.get('pay_grade', 0), latest_data.get('avatar_url', '')
                     )
                     await conn.execute(UPSERT_CZFANS_SQL, user_id, cz_level, club_status)
+                # 若解析出 douXXXXXXX 真实身份，顺手反哺全局 dou_alias_map
+                u_name = str(latest_data.get('user_name') or '')
+                if len(u_name) == 10 and u_name[:3].lower() == 'dou' and u_name[3:].isdigit() and str(user_id) != '111111':
+                    await conn.execute(
+                        UPSERT_DOU_ALIAS_SQL,
+                        u_name.lower(), str(user_id),
+                        latest_data.get('sec_uid', ''), latest_data.get('display_id', ''),
+                        int(latest_data.get('pay_grade') or 0), int(cz_level or 0)
+                    )
     except Exception as e:
         logger.error(f"❌ UPSERT 用户数据失败: {e}")
 
-async def fetch_sec_uid(session: AsyncSession, display_id: str, redis=None) -> str:
+async def fetch_sec_uid(session: AsyncSession, display_id: str, redis=None, force: bool = False) -> str:
     display_id = str(display_id).strip()
     cache_key = f"map:did2sec:{display_id}"
     
-    if redis:
+    if redis and not force:
         try:
             cached_val = await redis.get(cache_key)
             if cached_val: 
@@ -290,12 +351,15 @@ async def fetch_live_profile(session: AsyncSession, sec_uid: str, user_id: str, 
                 club_level = fans_club_data.get("level", 0) if isinstance(fans_club_data, dict) else 0
                 club_status = fans_club_data.get("user_fans_club_status", 0) if isinstance(fans_club_data, dict) else 0
 
+                user_data_obj = res_json.get("data", {}).get("user_data", {}) if isinstance(res_json.get("data"), dict) else {}
+                pay_grade_level = int((user_data_obj.get("pay_grade") or {}).get("level") or 0) if isinstance(user_data_obj, dict) else 0
                 return {
                     "user_id": raw_user_id, 
                     "sec_uid": parsed_sec_uid, 
                     "display_id": parsed_display_id,
                     "user_name": b_info.get("nickname", "未知用户"), 
                     "gender": b_info.get("gender", 0), 
+                    "pay_grade": pay_grade_level,
                     "avatar_url": avatar_uri,
                     "cz_club_level": int(club_level or 0),
                     "user_fans_club_status": int(club_status or 0),
@@ -306,24 +370,35 @@ async def fetch_live_profile(session: AsyncSession, sec_uid: str, user_id: str, 
     return {}
 
 async def cache_czlevel_result(redis, final_res: dict, latest_data: dict, target_sec_uid: str, target_display_id: str):
-    if not redis or final_res["level"] >= 12: return
-    cache_data = {**final_res, "source": "redis_cache"}
-    expire = 216000 if final_res["level"] < 11 else 21600
+    if not redis: return
+    valid_sec_uid = latest_data.get('sec_uid') or target_sec_uid
+    valid_display_id = latest_data.get('display_id') or target_display_id
     try:
         pipe = redis.pipeline()
+        if final_res["level"] >= 12:
+            # 满级后清除可能残留的低级单查缓存，并清除旧批量缓存以便下次查库回写最新
+            if valid_sec_uid: pipe.delete(f"czlevel:cache:{valid_sec_uid}")
+            if valid_display_id:
+                pipe.delete(f"czlevel:cache:{valid_display_id}")
+                pipe.delete(f"czlevel:did:{str(valid_display_id).lower()}")
+            await pipe.execute()
+            return
+        cache_data = {**final_res, "source": "redis_cache"}
+        expire = 216000 if final_res["level"] < 11 else 21600
         cache_payload = json.dumps(cache_data)
-        valid_sec_uid = latest_data.get('sec_uid') or target_sec_uid
         if valid_sec_uid: pipe.setex(f"czlevel:cache:{valid_sec_uid}", expire, cache_payload)
-        valid_display_id = latest_data.get('display_id') or target_display_id
-        if valid_display_id: pipe.setex(f"czlevel:cache:{valid_display_id}", expire, cache_payload)
+        if valid_display_id:
+            pipe.setex(f"czlevel:cache:{valid_display_id}", expire, cache_payload)
+            if final_res.get("source") == "api_cancelled":
+                pipe.delete(f"czlevel:did:{str(valid_display_id).lower()}")
         await pipe.execute()
     except Exception as e:
         logger.error(f"❌ 写入 Redis 缓存失败: {e}")
 
 # 🛡️ 已修复：终极网络查等级函数
-async def execute_network_update(pool, redis, target_sec_uid: str, target_display_id: str, target_user_id: str = "") -> tuple[bool, dict]:
+async def execute_network_update(pool, redis, target_sec_uid: str, target_display_id: str, target_user_id: str = "", force: bool = False) -> tuple[bool, dict]:
     # 使用 curl_cffi 的 AsyncSession
-    async with AsyncSession(impersonate="chrome124") as session:
+    async with AsyncSession(impersonate="chrome124", trust_env=False) as session:
         settings = await get_dynamic_settings(redis)
         
         # ====================================================================
@@ -331,7 +406,7 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
         # ====================================================================
         if not target_sec_uid and target_display_id:
             # 此时传入的可能是纯数字 display_id，优先通过低风险接口获取真实的 sec_uid
-            converted_sec_uid = await fetch_sec_uid(session, target_display_id, redis)
+            converted_sec_uid = await fetch_sec_uid(session, target_display_id, redis, force=force)
             
             if converted_sec_uid == "USER_NOT_FOUND":
                 final_res = {
@@ -351,8 +426,8 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
                 # 同步更新数据库内可能存在的改名绑定关系
                 await update_display_id_in_db(pool, target_display_id, target_sec_uid)
 
-        # 降级熔断拦截：如果最终只有 user_id 且全局开关关闭，则直接熔断
-        if not target_sec_uid and target_user_id and not settings["enable_uid_network_fetch"]:
+        # 降级熔断拦截：非强制模式且最终只有 user_id 且全局开关关闭时熔断
+        if not force and not target_sec_uid and target_user_id and not settings["enable_uid_network_fetch"]:
             logger.info(f"⏭️ 业务繁忙触发降级，跳过仅含 user_id [{target_user_id}] 的网络复查")
             return True, {
                 "user_id": target_user_id, "sec_uid": "", "display_id": target_display_id or "",
@@ -364,11 +439,11 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
             return False, {}
 
         # ====================================================================
-        # 闸门回查：满级拦截、注销拦截与本地盾牌
+        # 闸门回查：满级拦截、注销拦截与本地盾牌（强制更新模式跳过所有拦截）
         # ====================================================================
         user_record = await fetch_user_record_from_db(pool, target_sec_uid, target_display_id, target_user_id)
-        if user_record and user_record.get('raw_cz_level') is not None:
-            # 1. 库内已标记注销的用户拦截 (user_fans_club_status in (3, -1))
+        if not force and user_record and user_record.get('raw_cz_level') is not None:
+            # 1. 库内已标记注销的用户拦截 (user_fans_club_status in (3, -1))，等级归 0
             if user_record.get('user_fans_club_status') in (3, -1):
                 final_res = {
                     "user_id": str(user_record.get('user_id') or target_user_id),
@@ -376,7 +451,7 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
                     "display_id": target_display_id or user_record.get('display_id') or "",
                     "nickname": user_record.get('user_name') or "未知用户",
                     "avatar": build_avatar_url(user_record.get('avatar_url', '')),
-                    "level": user_record['raw_cz_level'],
+                    "level": 0,
                     "source": "database_cancelled_blocked",
                     "passed": False,
                 }
@@ -401,9 +476,16 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
             query_str = target_display_id or target_sec_uid or target_user_id
             shield_result = evaluate_business_shields(
                 user_record, query_str, target_sec_uid, target_display_id,
-                settings["enable_zero_level_shield"], settings["active_shield_days"]
+                settings["enable_zero_level_shield"],
+                settings["active_shield_days"],
+                settings["inactive_api_shield_days"]
             )
-            if shield_result and shield_result.get("source") in ["database_zero_blocked", "database_recent_blocked", "database_cancelled_blocked"]:
+            if shield_result and shield_result.get("source") in [
+                "database_zero_blocked",
+                "database_recent_blocked",
+                "database_cancelled_blocked",
+                "database_inactive_api_blocked",
+            ]:
                 await cache_czlevel_result(redis, shield_result, dict(user_record), target_sec_uid, target_display_id)
                 return True, shield_result
 
@@ -440,7 +522,7 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
                 "display_id": target_display_id or (user_record.get('display_id') if user_record else ""),
                 "nickname": user_record.get('user_name', '注销账号') if user_record else "注销账号",
                 "avatar": build_avatar_url(user_record.get('avatar_url', '') if user_record else ""),
-                "level": user_record.get('raw_cz_level', 0) if user_record else 0,
+                "level": 0,
                 "source": "api_cancelled",
                 "passed": False,
             }
@@ -460,7 +542,7 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
             "nickname": latest_data.get('user_name', '未知用户'),
             "avatar": build_avatar_url(latest_data.get('avatar_url', '')),
             "level": final_level,
-            "source": "api_updated",
+            "source": "api_force_updated" if force else "api_updated",
             "passed": final_level >= 12,
         }
 

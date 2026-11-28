@@ -121,7 +121,8 @@ async def batch_check_cz_level(req: CzLevelBatchRequest, request: Request):
                     "passed":     False,
                 })
 
-            if level < 12:
+            # 仅保留 P1（11级与0级）入队，P2/P3 直接丢弃
+            if level in (0, 11):
                 target_for_queue = record['sec_uid'] if (record and record.get('sec_uid')) else q_val
                 queue_type = "sec" if (record and record.get('sec_uid')) else ("did" if q_type == "display_id" else "uid")
                 await enqueue_to_batch_buffer(target_for_queue, level, queue_type)

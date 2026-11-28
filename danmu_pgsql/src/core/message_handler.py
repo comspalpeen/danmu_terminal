@@ -9,7 +9,7 @@ from src.utils.fetcher_utils import extract_user_info
 import re
 import asyncio
 from src.utils.feishu_notifier import FeishuNotifier
-from config import TARGET_ANCHOR_ID
+from config import TARGET_ANCHOR_ID, MYSTERY_VIP_ANCHOR_IDS
 logger = logging.getLogger("MsgHandler")
 GUARD_PRICE_MONTH = 1280
 GUARD_PRICE_YEAR = 15360
@@ -26,7 +26,8 @@ class MessageHandler:
         
         # ====== 核心主键配置 ======
         self.anchor_id = str(anchor_id or "")
-        self.target_anchor_id = TARGET_ANCHOR_ID
+        self.target_anchor_id = str(TARGET_ANCHOR_ID)
+        self.mystery_vip_ids = {str(x) for x in MYSTERY_VIP_ANCHOR_IDS}
         # ==========================
         
         self.vip_users_cache = {}
@@ -78,10 +79,14 @@ class MessageHandler:
         return teams
 
     async def handle(self, method, payload):
-        if method in ("WebcastSocialMessage",
-                      "WebcastRoomMessage",
-                      "WebcastEmojiChatMessage"):
-            # 只有专属主播直播间，才处理上述类型的进房/互动消息
+        if method == "WebcastMemberMessage":
+            # 神秘人 VIP 白名单直播间均放行进房消息做 L1 实名 webcast_uid 采集
+            if self.anchor_id not in self.mystery_vip_ids:
+                return False
+        elif method in ("WebcastSocialMessage",
+                        "WebcastRoomMessage",
+                        "WebcastEmojiChatMessage"):
+            # 只有陈泽主号专属直播间，才处理上述类型的社交/互动粉丝采集
             if self.anchor_id != self.target_anchor_id:
                 return False
         try:
@@ -128,6 +133,8 @@ class MessageHandler:
                 logger.info(f"[Control] 收到下播信号 room={self.room_id}")
                 if self.db and self.room_id:
                     await self.db.set_room_ended(self.room_id)
+                if self.anchor_id in self.mystery_vip_ids and self.gift_processor and hasattr(self.gift_processor, 'mystery_resolver'):
+                    await self.gift_processor.mystery_resolver.on_vip_room_stop(self.room_id)
                 return True
         except Exception as e:
             logger.error(f"解析 Control 异常: {e}", exc_info=True)
@@ -152,13 +159,13 @@ class MessageHandler:
             }
             chat_data.update(user_info)
     
-            # ✅ 核心拦截：只把被脱敏的匿名/神秘人弹幕扔入解析器走缓存
-            if chat_data.get('is_mystery') and chat_data.get('user_id') == '111111':
-                if self.gift_processor and hasattr(self.gift_processor, 'mystery_resolver'):
-                    await self.gift_processor.mystery_resolver.add_task(chat_data)
-                    return
-    
-            # 常规用户或资料完整的普通神秘人，直接入库
+            resolver = getattr(self.gift_processor, 'mystery_resolver', None) if self.gift_processor else None
+            if resolver:
+                if chat_data.get('user_id') == '111111' or chat_data.get('is_mystery'):
+                    await resolver.resolve_from_cache(chat_data)
+                else:
+                    await resolver.record_real_user_wuid(self.room_id, self.anchor_id, user_info)
+
             if self.db:
                 await self.db.insert_chat(chat_data)
         except Exception as e:
@@ -238,6 +245,12 @@ class MessageHandler:
             }
             gift_data.update(user_info)
 
+            resolver = getattr(self.gift_processor, 'mystery_resolver', None) if self.gift_processor else None
+            if resolver and user_info.get('user_id') != '111111' and not user_info.get('is_mystery'):
+                await resolver.record_real_user_wuid(
+                    self.room_id, self.anchor_id, user_info,
+                    total_diamond=diamond_count * combo_count * group_count
+                )
             if self.gift_processor:
                 await self.gift_processor.process_gift(gift_data)
         except Exception as e:
@@ -257,8 +270,16 @@ class MessageHandler:
                 "content": f"[房管飘屏] {msg.content}",
                 "event_time": time.time(),
                 "created_at": time.time(),
+                "_msg_type": "chat",
             }
             chat_data.update(user_info)
+
+            resolver = getattr(self.gift_processor, 'mystery_resolver', None) if self.gift_processor else None
+            if resolver:
+                if chat_data.get('user_id') == '111111' or chat_data.get('is_mystery'):
+                    await resolver.resolve_from_cache(chat_data)
+                else:
+                    await resolver.record_real_user_wuid(self.room_id, self.anchor_id, user_info)
 
             if self.db:
                 await self.db.insert_chat(chat_data)
@@ -279,8 +300,16 @@ class MessageHandler:
                 "content": f"[特权飘屏] {msg.content}",
                 "event_time": time.time(),
                 "created_at": time.time(),
+                "_msg_type": "chat",
             }
             chat_data.update(user_info)
+
+            resolver = getattr(self.gift_processor, 'mystery_resolver', None) if self.gift_processor else None
+            if resolver:
+                if chat_data.get('user_id') == '111111' or chat_data.get('is_mystery'):
+                    await resolver.resolve_from_cache(chat_data)
+                else:
+                    await resolver.record_real_user_wuid(self.room_id, self.anchor_id, user_info)
 
             if self.db:
                 await self.db.insert_chat(chat_data)
@@ -318,6 +347,10 @@ class MessageHandler:
 
             if message.HasField("user"):
                 user_info = extract_user_info(message.user, self.anchor_id)
+                if self.anchor_id in self.mystery_vip_ids:
+                    resolver = getattr(self.gift_processor, 'mystery_resolver', None) if self.gift_processor else None
+                    if resolver:
+                        await resolver.record_real_user_wuid(self.room_id, self.anchor_id, user_info)
                 await self._check_and_save_vip(user_info)
 
             if self.db and self.room_id:
@@ -539,77 +572,24 @@ class MessageHandler:
                     await self.db.upsert_vip_user(user_info, self.anchor_id)
 
     async def _parse_member(self, payload):
+        """VIP 进房通道：白名单主播均登记 L1 webcast_uid (脱衣回溯)；仅陈泽主号写入 cz_fans 粉丝表"""
         try:
+            if self.anchor_id not in self.mystery_vip_ids:
+                return
             message = douyin_pb2.MemberMessage()
             message.ParseFromString(payload)
-            
-            if message.HasField("user"):
-                user_obj = message.user
-                
-                is_mystery = getattr(user_obj, "mystery_man", 0) == 2
-                is_target_anchor = (self.anchor_id == self.target_anchor_id)
-                
-                if not is_mystery and not is_target_anchor:
-                    return
-                
-                if is_mystery:
-                    real_uid = str(user_obj.id)
-                    real_sec_uid = getattr(user_obj, "secUid", "")
-                    real_display_id = getattr(user_obj, "displayId", "")
-                    
-                    is_dou_user = False
-                    if user_obj.id == 111111:
-                        is_dou_user = bool(re.match(r'^dou\d{7}$', user_obj.nickName, re.IGNORECASE))
-                        
-                        try:
-                            if message.HasField("enterEffectConfig") and message.enterEffectConfig.HasField("text"):
-                                for piece in message.enterEffectConfig.text.piecesList:
-                                    if piece.HasField("userValue") and piece.userValue.HasField("user"):
-                                        real_user = piece.userValue.user
-                                        if real_user.id and real_user.id != 111111:
-                                            real_uid = str(real_user.id)
-                                            real_sec_uid = getattr(real_user, "secUid", "")
-                                            real_display_id = getattr(real_user, "displayId", "")
-                                            
-                                            user_obj.id = real_user.id
-                                            user_obj.secUid = real_sec_uid
-                                            user_obj.displayId = real_display_id
-                                            break
-                        except Exception as e:
-                            logger.warning(f"[Member] 尝试还原双开隐身用户真实ID失败: {e}")
-    
-                    if real_uid and real_uid != "111111":
-                        webcast_uid = getattr(user_obj, "webcastUid", "")
-                        
-                        temp_info = extract_user_info(user_obj, self.anchor_id)
-                        user_name = temp_info.get('user_name', '')
-                        pay_grade = temp_info.get('pay_grade', 0)
-    
-                        resolved_info = {
-                            'id': real_uid,
-                            'sec_uid': real_sec_uid,
-                            'display_id': real_display_id
-                        }
-                        
-                        redis_client = get_redis()
-                        pipe = redis_client.pipeline()
-                        
-                        if webcast_uid:
-                            pipe.setex(f"mystery:uid:{webcast_uid}", 21600, orjson.dumps(resolved_info))
-                            
-                        if is_dou_user and pay_grade > 0:
-                            combo_key = f"mystery:combo:{user_name}:{pay_grade}"
-                            pipe.setex(combo_key, 86400 * 5, orjson.dumps(resolved_info))
-                            
-                        await pipe.execute()
-    
-                if is_target_anchor:
-                    final_user_info = extract_user_info(user_obj, self.anchor_id)
-                    await self._check_and_save_vip(final_user_info)
-                
+            if not message.HasField("user"):
+                return
+
+            user_info = extract_user_info(message.user, self.anchor_id)
+            resolver = getattr(self.gift_processor, 'mystery_resolver', None) if self.gift_processor else None
+            if resolver:
+                await resolver.record_real_user_wuid(self.room_id, self.anchor_id, user_info)
+            if self.anchor_id == self.target_anchor_id:
+                await self._check_and_save_vip(user_info)
         except Exception as e:
             logger.error(f"解析 MemberMessage 异常: {e}", exc_info=True)
-            
+
     async def _parse_fansclub(self, payload):
         try:
             message = douyin_pb2.FansclubMessage()
@@ -628,6 +608,9 @@ class MessageHandler:
 
             if is_target_anchor:
                 user_info = extract_user_info(message.user, self.anchor_id)
+                resolver = getattr(self.gift_processor, 'mystery_resolver', None) if self.gift_processor else None
+                if resolver:
+                    await resolver.record_real_user_wuid(self.room_id, self.anchor_id, user_info)
                 await self._check_and_save_vip(user_info)
             
             if action == 7:

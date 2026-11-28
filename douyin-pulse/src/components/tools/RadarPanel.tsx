@@ -80,40 +80,50 @@ export default function RadarPanel(props: RadarPanelProps) {
         </div>
       )}
       <div className="rounded-[1.75rem] border border-border bg-background/40 p-4 md:p-5 mt-6">
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-          <h2 className="text-lg font-black tracking-tight text-foreground flex items-center gap-2">
-            <span className="text-primary underline decoration-primary/30 underline-offset-4">{queryDate}</span> 新增结果池
-            {scanStatus === 'processing' && (
-              <span className="flex h-2 w-2 relative ml-1">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-primary"></span>
-              </span>
+        <div className="mb-4 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+          <div>
+            <h2 className="text-lg font-black tracking-tight text-foreground flex items-center gap-2">
+              预览结果
+              {scanStatus === 'processing' && (
+                <span className="flex h-2 w-2 relative ml-1">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-primary"></span>
+                </span>
+              )}
+            </h2>
+            <p className="text-sm text-muted-foreground">
+              查询日期：{queryDate} · 数据库新增高等级粉丝记录
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary/5 px-3 py-1 text-xs text-primary font-medium">
+              <FileDown className="h-3.5 w-3.5" />
+              新增名单 {scanResults.length} 人
+            </div>
+            {scanResults.length > 0 && (
+              <Button size="sm" variant="outline" onClick={handleExportNewFans} disabled={radarLoading || selectedFanIds.size === 0}>
+                {radarLoading ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <FileDown className="h-4 w-4 mr-1" />}
+                导出已勾选 ({selectedFanIds.size})
+              </Button>
             )}
-          </h2>
-
-          {scanResults.length > 0 && (
-            <Button size="sm" variant="default" onClick={handleExportNewFans} disabled={radarLoading || selectedFanIds.size === 0} className="shadow-md">
-              {radarLoading ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <FileDown className="h-4 w-4 mr-1" />}
-              导出已勾选 ({selectedFanIds.size})
-            </Button>
-          )}
+          </div>
         </div>
 
         {scanStatus === 'processing' && (
-          <div className="flex flex-col items-center justify-center py-12 text-primary/60 bg-primary/5 rounded-2xl border border-primary/10">
-            <Loader2 className="h-8 w-8 animate-spin mb-4" />
-            <p className="text-sm font-medium animate-pulse max-w-md text-center">{props.scanMessage}</p>
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border px-4 py-10 text-center text-sm text-muted-foreground">
+            <Loader2 className="h-7 w-7 animate-spin mb-3 text-primary" />
+            <p className="font-medium animate-pulse max-w-md">{scanMessage}</p>
           </div>
         )}
 
         {scanStatus !== 'processing' && scanResults.length === 0 && (
-          <div className="rounded-2xl border border-dashed border-primary/20 bg-primary/5 px-4 py-12 text-center text-sm text-primary/80">
+          <div className="rounded-2xl border border-dashed border-border px-4 py-10 text-center text-sm text-muted-foreground">
             {queryDate} 当日数据库中未找到新增的高等级粉丝记录。
           </div>
         )}
 
         {scanStatus !== 'processing' && scanResults.length > 0 && (
-          <div className="overflow-x-auto rounded-xl border border-border shadow-sm">
+          <div className="overflow-x-auto rounded-xl border border-border">
             <Table>
               <TableHeader className="bg-muted/50">
                 <TableRow>

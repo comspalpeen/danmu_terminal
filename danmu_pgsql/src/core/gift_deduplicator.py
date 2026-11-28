@@ -128,8 +128,10 @@ class AsyncGiftDeduplicator:
         # 2. 粉丝灯牌单独极速路由 (覆盖常态与 9钻/99钻 变种)
         if gift_id == "685" or gift_name in ["粉丝团灯牌", "点点星光", "闪烁星河"]:
             if self.db:
-                # 依据开关决定底层是否将其写入 live_gifts 明细表 (需在 __init__ 中定义 self.SAVE_LIGHT_STICK_DETAILS)
                 gift_data['_is_light_stick'] = not getattr(self, 'SAVE_LIGHT_STICK_DETAILS', False)
+                if str(user_id) == '111111' or gift_data.get('is_mystery'):
+                    gift_data['_msg_type'] = 'gift'
+                    await self.mystery_resolver.resolve_from_cache(gift_data)
                 await self.db.insert_gift(gift_data)
             return
 
@@ -192,11 +194,11 @@ class AsyncGiftDeduplicator:
                 uid = str(data_to_write.get('user_id', ''))
                 is_mystery = data_to_write.get('is_mystery', False)
                 
-                # 路由判断：如果是脱敏的神秘人，送到慢速解析队列处理；否则直入数据库
+                # 热路径 0 阻塞查缓存还原，立即入库 (未命中带 webcast_uid 入库，待后台回溯)
                 if uid == '111111' or is_mystery:
-                    await self.mystery_resolver.add_task(data_to_write)
-                else:
-                    await self.db.insert_gift(data_to_write)
+                    data_to_write['_msg_type'] = 'gift'
+                    await self.mystery_resolver.resolve_from_cache(data_to_write)
+                await self.db.insert_gift(data_to_write)
 
     async def _flush_single_data_direct(self, data_to_write):
         if not self.db or not data_to_write: return
@@ -214,10 +216,10 @@ class AsyncGiftDeduplicator:
                 uid = str(data_to_write.get('user_id', ''))
                 is_mystery = data_to_write.get('is_mystery', False)
                 
-                if (uid == '111111' or is_mystery) and is_mystery:
-                    await self.mystery_resolver.add_task(data_to_write)
-                else:
-                    await self.db.insert_gift(data_to_write)
+                if uid == '111111' or is_mystery:
+                    data_to_write['_msg_type'] = 'gift'
+                    await self.mystery_resolver.resolve_from_cache(data_to_write)
+                await self.db.insert_gift(data_to_write)
         except Exception as e:
             logger.error(f"❌ 强制写入失败: {e}")
 

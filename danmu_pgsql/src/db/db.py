@@ -65,12 +65,35 @@ class AsyncPostgresHandler:
             INSERT INTO users (user_id, sec_uid, display_id, user_name, gender, pay_grade, avatar_url)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT (user_id) DO UPDATE SET
-                sec_uid = EXCLUDED.sec_uid,
-                display_id = CASE WHEN EXCLUDED.display_id != '' THEN EXCLUDED.display_id ELSE users.display_id END,
-                user_name = CASE WHEN $8 = TRUE THEN users.user_name ELSE EXCLUDED.user_name END,
-                gender = EXCLUDED.gender,
+                sec_uid = CASE
+                    WHEN EXCLUDED.sec_uid != '' AND EXCLUDED.sec_uid != '111111' THEN EXCLUDED.sec_uid
+                    ELSE users.sec_uid
+                END,
+                display_id = CASE
+                    WHEN EXCLUDED.display_id != '' AND EXCLUDED.display_id != '111111' THEN EXCLUDED.display_id
+                    ELSE users.display_id
+                END,
+                user_name = CASE
+                    WHEN $8 = TRUE THEN users.user_name
+                    WHEN EXCLUDED.user_name IS NULL OR EXCLUDED.user_name = '' THEN users.user_name
+                    WHEN EXCLUDED.user_name LIKE '神秘人%' AND users.user_name IS NOT NULL AND users.user_name != '' THEN users.user_name
+                    WHEN EXCLUDED.user_name ~* '^dou[0-9]{7}$'
+                         AND users.user_name IS NOT NULL AND users.user_name != ''
+                         AND users.user_name !~* '^dou[0-9]{7}$'
+                         AND users.user_name NOT LIKE '神秘人%' THEN users.user_name
+                    ELSE EXCLUDED.user_name
+                END,
+                gender = CASE WHEN EXCLUDED.gender != 0 THEN EXCLUDED.gender ELSE users.gender END,
                 pay_grade = GREATEST(users.pay_grade, EXCLUDED.pay_grade),
-                avatar_url = CASE WHEN $8 = TRUE THEN users.avatar_url ELSE EXCLUDED.avatar_url END,
+                avatar_url = CASE
+                    WHEN $8 = TRUE THEN users.avatar_url
+                    WHEN EXCLUDED.avatar_url IS NULL OR EXCLUDED.avatar_url = '' THEN users.avatar_url
+                    WHEN (EXCLUDED.avatar_url ILIKE '%mystery%' OR EXCLUDED.avatar_url ILIKE '%mosaic-legacy%')
+                         AND users.avatar_url IS NOT NULL AND users.avatar_url != ''
+                         AND users.avatar_url NOT ILIKE '%mystery%'
+                         AND users.avatar_url NOT ILIKE '%mosaic-legacy%' THEN users.avatar_url
+                    ELSE EXCLUDED.avatar_url
+                END,
                 updated_at = CURRENT_TIMESTAMP;
         """
         
@@ -202,26 +225,32 @@ class AsyncPostgresHandler:
                     is_mystery = data.get('is_mystery', False)
                     is_restored_mystery = data.get('_is_restored_mystery', False)
                     
-                    is_dou_user = bool(user_name.lower().startswith('dou') and user_name[3:].isdigit())
-                    is_incomplete_mystery = (is_mystery or is_restored_mystery) and not display_id
+                    is_dou_user = bool(len(user_name) == 10 and user_name[:3].lower() == 'dou' and user_name[3:].isdigit())
+                    is_mask_state = bool(is_mystery or is_restored_mystery)
+                    is_incomplete_mystery = is_mask_state and not display_id
+                    # 仅对未还原(111111)或神秘人/还原记录落库 webcast_uid，其余存 NULL 节省空间
+                    raw_wuid = data.get('webcast_uid') or ''
+                    row_webcast_uid = raw_wuid if (raw_wuid and raw_wuid != '111111' and (uid_str == '111111' or is_mask_state)) else None
             
                     # ====== 核心拦截更新 ======
-                    if uid_str != "111111" and not is_dou_user and not is_incomplete_mystery:
-                        existing_user = users_batch.get(uid)
-                        if existing_user:
-                            current_pay = max(current_pay, existing_user[5]) 
-                            clean_avatar = clean_avatar or existing_user[6]  
-            
-                        users_batch[uid] = (
-                            uid, 
-                            data.get('sec_uid', '') or (existing_user[1] if existing_user else ''),
-                            display_id or (existing_user[2] if existing_user else ''),
-                            user_name or (existing_user[3] if existing_user else ''), 
-                            data.get('gender', 0), 
-                            current_pay, 
-                            clean_avatar,
-                            is_mystery 
-                        )
+                    # 真名保护已在 UPSERT_USERS_SQL 内强制执行；还原出的神秘人仍避免盲目用假名覆盖
+                    if uid_str != "111111" and not is_incomplete_mystery:
+                        if not is_restored_mystery:
+                            existing_user = users_batch.get(uid)
+                            if existing_user:
+                                current_pay = max(current_pay, existing_user[5]) 
+                                clean_avatar = clean_avatar or existing_user[6]  
+                
+                            users_batch[uid] = (
+                                uid, 
+                                data.get('sec_uid', '') or (existing_user[1] if existing_user else ''),
+                                display_id or (existing_user[2] if existing_user else ''),
+                                user_name or (existing_user[3] if existing_user else ''), 
+                                data.get('gender', 0), 
+                                current_pay, 
+                                clean_avatar,
+                                is_mask_state 
+                            )
             
                         # 2. 收集专属房间活跃者 (依赖 anchor_id)
                         if str(anchor_id) == TARGET_ANCHOR_ID:
@@ -231,7 +260,7 @@ class AsyncPostgresHandler:
                             raw_cz_fans[uid] = (uid, current_cz_level)
                     # ----------------------------------------------------
 
-                    # 差异化解析 (此部分不受拦截影响，正常流转)
+                    # 差异化解析 (此部分不受拦截影响，正常流转；user_name 保持 WS 原样)
                     if data_type == 'gift':
                         clean_gift_icon = extract_filename(data.get('gift_icon_url', ''))
                         diamond_count = data.get('diamond_count', 0)
@@ -246,7 +275,7 @@ class AsyncPostgresHandler:
                                 data.get('gift_id', ''), data.get('gift_name', ''), 
                                 clean_gift_icon, diamond_count, combo_count, group_count, total_diamond,
                                 data.get('pay_grade', 0), clean_pay_icon, data.get('fans_club_level', 0), clean_fans_icon, 
-                                to_dt(data.get('send_time')), to_dt(data.get('created_at'))
+                                to_dt(data.get('send_time')), to_dt(data.get('created_at')), row_webcast_uid
                             ))
 
                         if room_id not in room_updates: room_updates[room_id] = {'diamond': 0, 'ticket': 0}
@@ -260,7 +289,7 @@ class AsyncPostgresHandler:
                         specific_batch.append((
                             room_id, uid, data.get('user_name', ''), data.get('content', ''), 
                             data.get('pay_grade', 0), clean_pay_icon, data.get('fans_club_level', 0), clean_fans_icon, 
-                            to_dt(data.get('event_time')), to_dt(data.get('created_at'))
+                            to_dt(data.get('event_time')), to_dt(data.get('created_at')), row_webcast_uid
                         ))
                         room_updates[room_id] = room_updates.get(room_id, 0) + 1
                         
@@ -320,8 +349,8 @@ class AsyncPostgresHandler:
                                     await conn.executemany("""
                                         INSERT INTO live_gifts (room_id, user_id, user_name, to_user_id, gift_id, gift_name, gift_icon,
                                         diamond_count, combo_count, group_count, total_diamond_count, pay_grade, pay_grade_icon, 
-                                        fans_club_level, fans_club_icon, send_time, created_at) 
-                                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17);
+                                        fans_club_level, fans_club_icon, send_time, created_at, webcast_uid) 
+                                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18);
                                     """, specific_batch)
                                 if room_updates:
                                     room_update_params = [(v['ticket'], v['diamond'], k) for k, v in sorted(room_updates.items(), key=lambda x: x[0])]
@@ -333,8 +362,8 @@ class AsyncPostgresHandler:
                                 if specific_batch:
                                     await conn.executemany("""
                                         INSERT INTO live_chats (room_id, user_id, user_name, content, pay_grade, pay_grade_icon, 
-                                        fans_club_level, fans_club_icon, event_time, created_at) 
-                                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10);
+                                        fans_club_level, fans_club_icon, event_time, created_at, webcast_uid) 
+                                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);
                                     """, specific_batch)
                                 if room_updates:
                                     room_chat_params = [(v, k) for k, v in sorted(room_updates.items(), key=lambda x: x[0])]
@@ -696,6 +725,277 @@ class AsyncPostgresHandler:
 
         except Exception as e:
             logger.error(f"❌ [DB] 独立更新 VIP 用户失败: {e}")
+
+    async def backfill_mystery_by_wuid(self, room_id: str, webcast_uid: str, real_uid: str):
+        """按 (room_id, webcast_uid) 回溯更新本场未还原的礼物和弹幕 user_id (利用 BitmapAnd 索引毫秒级完成)"""
+        if not self.pool or not room_id or not webcast_uid or not real_uid or real_uid == "111111":
+            return 0, 0
+        g_cnt, c_cnt = 0, 0
+        try:
+            async with self.pool.acquire() as conn:
+                res_g = await conn.execute(
+                    "UPDATE live_gifts SET user_id = $1 WHERE room_id = $2 AND user_id = '111111' AND webcast_uid = $3",
+                    str(real_uid), str(room_id), str(webcast_uid),
+                )
+                res_c = await conn.execute(
+                    "UPDATE live_chats SET user_id = $1 WHERE room_id = $2 AND user_id = '111111' AND webcast_uid = $3",
+                    str(real_uid), str(room_id), str(webcast_uid),
+                )
+                g_cnt = int(res_g.split()[-1]) if res_g and res_g.startswith("UPDATE") else 0
+                c_cnt = int(res_c.split()[-1]) if res_c and res_c.startswith("UPDATE") else 0
+        except Exception as e:
+            logger.error(f"❌ [DB] 回溯更新神秘人失败 room={room_id} wuid={webcast_uid}: {e}")
+        return g_cnt, c_cnt
+
+    async def load_all_dou_aliases(self):
+        if not self.pool:
+            return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT d.dou_name, d.user_id,
+                           COALESCE(NULLIF(d.sec_uid, ''), u.sec_uid, '') AS sec_uid,
+                           COALESCE(NULLIF(d.display_id, ''), u.display_id::text, '') AS display_id,
+                           GREATEST(COALESCE(d.pay_grade, 0), COALESCE(u.pay_grade, 0)) AS pay_grade,
+                           COALESCE(d.cz_club_level, 0) AS cz_club_level
+                    FROM dou_alias_map d
+                    LEFT JOIN users u ON d.user_id = u.user_id
+                    """
+                )
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"❌ [DB] 加载 dou_alias_map 失败: {e}")
+            return []
+
+    async def upsert_dou_alias(
+        self, dou_name: str, user_id: str, sec_uid: str = "", display_id: str = "",
+        pay_grade: int = 0, cz_club_level: int = 0, source: str = "passive"
+    ) -> str:
+        """按 user_id 主键覆写最新 dou_name，返回旧 dou_name (若有变化则供调用方清理旧 Redis 键)"""
+        if not self.pool or not dou_name or not user_id or user_id == "111111":
+            return ""
+        new_dname = dou_name.lower()
+        sql = """
+            INSERT INTO dou_alias_map (dou_name, user_id, sec_uid, display_id, pay_grade, cz_club_level, source)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (user_id) DO UPDATE SET
+                dou_name = EXCLUDED.dou_name,
+                sec_uid = CASE WHEN EXCLUDED.sec_uid != '' THEN EXCLUDED.sec_uid ELSE dou_alias_map.sec_uid END,
+                display_id = CASE WHEN EXCLUDED.display_id != '' THEN EXCLUDED.display_id ELSE dou_alias_map.display_id END,
+                pay_grade = GREATEST(dou_alias_map.pay_grade, EXCLUDED.pay_grade),
+                cz_club_level = GREATEST(dou_alias_map.cz_club_level, EXCLUDED.cz_club_level),
+                source = EXCLUDED.source,
+                updated_at = CURRENT_TIMESTAMP;
+        """
+        old_dname = ""
+        try:
+            async with self.pool.acquire() as conn:
+                old_dname = await conn.fetchval(
+                    "SELECT dou_name FROM dou_alias_map WHERE user_id = $1", str(user_id)
+                ) or ""
+                await conn.execute(
+                    sql, new_dname, str(user_id), sec_uid or "", display_id or "",
+                    int(pay_grade or 0), int(cz_club_level or 0), source
+                )
+        except Exception as e:
+            logger.debug(f"[DB] upsert_dou_alias 失败: {e}")
+        return old_dname if (old_dname and old_dname != new_dname) else ""
+
+    async def upsert_vip_watchlist(
+        self, user_id: str, sec_uid: str = "", display_id: str = "", user_name: str = "",
+        pay_grade: int = 0, priority: int = 60, source: str = "auto", inc_mystery_hit: bool = False
+    ):
+        if not self.pool or not user_id or user_id == "111111":
+            return
+        hit_inc = 1 if inc_mystery_hit else 0
+        sql = """
+            INSERT INTO vip_mystery_watchlist (
+                user_id, sec_uid, display_id, user_name, pay_grade,
+                priority, source, mystery_hits, is_active, last_mystery_at, last_seen_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ON CONFLICT (user_id) DO UPDATE SET
+                sec_uid = CASE WHEN EXCLUDED.sec_uid != '' THEN EXCLUDED.sec_uid ELSE vip_mystery_watchlist.sec_uid END,
+                display_id = CASE WHEN EXCLUDED.display_id != '' THEN EXCLUDED.display_id ELSE vip_mystery_watchlist.display_id END,
+                user_name = CASE
+                    WHEN EXCLUDED.user_name != '' AND EXCLUDED.user_name NOT LIKE '神秘人%' AND EXCLUDED.user_name !~* '^dou[0-9]{7}$'
+                    THEN EXCLUDED.user_name
+                    ELSE vip_mystery_watchlist.user_name
+                END,
+                pay_grade = GREATEST(vip_mystery_watchlist.pay_grade, EXCLUDED.pay_grade),
+                priority = LEAST(100, GREATEST(vip_mystery_watchlist.priority, EXCLUDED.priority) + CASE WHEN $8 > 0 THEN 10 ELSE 0 END),
+                mystery_hits = vip_mystery_watchlist.mystery_hits + $8,
+                is_active = TRUE,
+                last_mystery_at = CASE WHEN $8 > 0 THEN CURRENT_TIMESTAMP ELSE vip_mystery_watchlist.last_mystery_at END,
+                last_seen_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP;
+        """
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    sql, str(user_id), sec_uid or "", display_id or "", user_name or "",
+                    int(pay_grade or 0), int(priority or 60), source, hit_inc
+                )
+        except Exception as e:
+            logger.debug(f"[DB] upsert_vip_watchlist 失败: {e}")
+
+    async def batch_upsert_vip_watchlist(self, items: list):
+        if not self.pool or not items:
+            return
+        sql = """
+            INSERT INTO vip_mystery_watchlist (user_id, sec_uid, display_id, user_name, pay_grade, priority, source, last_seen_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP)
+            ON CONFLICT (user_id) DO UPDATE SET
+                sec_uid = CASE WHEN EXCLUDED.sec_uid != '' THEN EXCLUDED.sec_uid ELSE vip_mystery_watchlist.sec_uid END,
+                display_id = CASE WHEN EXCLUDED.display_id != '' THEN EXCLUDED.display_id ELSE vip_mystery_watchlist.display_id END,
+                user_name = CASE
+                    WHEN EXCLUDED.user_name != '' AND EXCLUDED.user_name NOT LIKE '神秘人%' AND EXCLUDED.user_name !~* '^dou[0-9]{7}$'
+                    THEN EXCLUDED.user_name
+                    ELSE vip_mystery_watchlist.user_name
+                END,
+                pay_grade = GREATEST(vip_mystery_watchlist.pay_grade, EXCLUDED.pay_grade),
+                priority = GREATEST(vip_mystery_watchlist.priority, EXCLUDED.priority),
+                last_seen_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP;
+        """
+        args = [
+            (
+                str(i["user_id"]), i.get("sec_uid", ""), i.get("display_id", ""),
+                i.get("user_name", ""), int(i.get("pay_grade") or 0),
+                int(i.get("priority") or 60), i.get("source", "seats")
+            )
+            for i in items if i.get("user_id") and str(i["user_id"]) != "111111"
+        ]
+        if not args:
+            return
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.executemany(sql, args)
+        except Exception as e:
+            logger.debug(f"[DB] batch_upsert_vip_watchlist 失败: {e}")
+
+    async def batch_upsert_users_safe(self, items: list):
+        if not self.pool or not items:
+            return
+        args = [
+            (
+                str(i["user_id"]), i.get("sec_uid", ""), i.get("display_id", ""),
+                i.get("user_name", ""), int(i.get("gender") or 0),
+                int(i.get("pay_grade") or 0), i.get("avatar_url", ""), False
+            )
+            for i in items if i.get("user_id") and str(i["user_id"]) != "111111"
+        ]
+        if not args:
+            return
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.executemany(self.UPSERT_USERS_SQL, args)
+        except Exception as e:
+            logger.debug(f"[DB] batch_upsert_users_safe 失败: {e}")
+
+    async def get_vip_prewarm_candidates(self, limit: int = 150):
+        if not self.pool:
+            return []
+        sql = """
+            SELECT w.user_id,
+                   COALESCE(NULLIF(w.sec_uid, ''), u.sec_uid, '') AS sec_uid,
+                   COALESCE(NULLIF(w.display_id, ''), u.display_id::text, '') AS display_id,
+                   COALESCE(NULLIF(w.user_name, ''), u.user_name, '') AS user_name,
+                   GREATEST(COALESCE(w.pay_grade, 0), COALESCE(u.pay_grade, 0)) AS pay_grade
+            FROM vip_mystery_watchlist w
+            LEFT JOIN users u ON w.user_id = u.user_id
+            WHERE w.is_active = TRUE
+              AND COALESCE(NULLIF(w.sec_uid, ''), u.sec_uid, '') != ''
+            ORDER BY w.is_pinned DESC, w.priority DESC, w.mystery_hits DESC,
+                     w.last_mystery_at DESC NULLS LAST
+            LIMIT $1;
+        """
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(sql, int(limit))
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"❌ [DB] 查询 VIP 预热池失败: {e}")
+            return []
+
+    async def find_snipe_candidates(self, pay_grade: int, fans_club_level: int, limit: int = 25):
+        """L4 特征剪枝（收窄版）：仅针对佩戴陈泽 16~20 级灯牌的大额神秘人，直接查精小表 high_level_fans"""
+        if not self.pool or fans_club_level < 16:
+            return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT h.user_id, COALESCE(NULLIF(h.sec_uid, ''), u.sec_uid, '') AS sec_uid,
+                           COALESCE(NULLIF(h.display_id, ''), u.display_id::text, '') AS display_id,
+                           COALESCE(u.user_name, h.nickname, '') AS user_name,
+                           GREATEST(COALESCE(h.pay_grade, 0), COALESCE(u.pay_grade, 0)) AS pay_grade
+                    FROM high_level_fans h
+                    LEFT JOIN users u ON h.user_id = u.user_id
+                    WHERE h.club_level BETWEEN $1 AND $2
+                      AND ($3 = 0 OR GREATEST(COALESCE(h.pay_grade, 0), COALESCE(u.pay_grade, 0)) = 0
+                           OR GREATEST(COALESCE(h.pay_grade, 0), COALESCE(u.pay_grade, 0)) BETWEEN $4 AND $5)
+                      AND COALESCE(NULLIF(h.sec_uid, ''), u.sec_uid, '') != ''
+                    ORDER BY
+                      CASE WHEN GREATEST(COALESCE(h.pay_grade, 0), COALESCE(u.pay_grade, 0)) = $3 THEN 0 ELSE 1 END,
+                      h.intimacy DESC
+                    LIMIT $6;
+                    """,
+                    max(16, fans_club_level - 1), fans_club_level + 1,
+                    pay_grade, max(0, pay_grade - 2), pay_grade + 2, limit
+                )
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.warning(f"[DB] L4 16+级粉丝团剪枝查询异常: {e}")
+            return []
+
+    async def upsert_pending_mystery_tracker(
+        self, room_id: str, webcast_uid: str, anchor_id: str,
+        user_name: str, pay_grade: int, fans_club_level: int, total_diamonds: int
+    ):
+        """将 VIP 间达到高价值门槛(>=3000钻)的未还原神秘人登记至下播 7 天守株待兔追踪表"""
+        if not self.pool or not room_id or not webcast_uid or webcast_uid == "111111":
+            return
+        sql = """
+            INSERT INTO mystery_pending_tracker (
+                room_id, webcast_uid, anchor_id, user_name,
+                pay_grade, fans_club_level, total_diamonds,
+                status, created_at, expire_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + INTERVAL '7 days')
+            ON CONFLICT (room_id, webcast_uid) DO UPDATE SET
+                user_name = CASE WHEN EXCLUDED.user_name != '' THEN EXCLUDED.user_name ELSE mystery_pending_tracker.user_name END,
+                pay_grade = GREATEST(mystery_pending_tracker.pay_grade, EXCLUDED.pay_grade),
+                fans_club_level = GREATEST(mystery_pending_tracker.fans_club_level, EXCLUDED.fans_club_level),
+                total_diamonds = GREATEST(mystery_pending_tracker.total_diamonds, EXCLUDED.total_diamonds);
+        """
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    sql, str(room_id), str(webcast_uid), str(anchor_id or TARGET_ANCHOR_ID),
+                    user_name or "", int(pay_grade or 0), int(fans_club_level or 0), int(total_diamonds or 0)
+                )
+        except Exception as e:
+            logger.debug(f"[DB] upsert_pending_mystery_tracker 失败: {e}")
+
+    async def mark_pending_tracker_resolved(self, room_id: str, webcast_uid: str, real_uid: str):
+        """场内一旦解出，立即同步关闭下播追踪表中的对应待查项"""
+        if not self.pool or not room_id or not webcast_uid:
+            return
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE mystery_pending_tracker
+                    SET status = 'resolved', resolved_user_id = $1, resolved_at = CURRENT_TIMESTAMP,
+                        last_result = 'live_resolved'
+                    WHERE room_id = $2 AND webcast_uid = $3 AND status = 'pending';
+                    """,
+                    str(real_uid), str(room_id), str(webcast_uid)
+                )
+        except Exception:
+            pass
 
     async def close(self):
         self._shutting_down = True  

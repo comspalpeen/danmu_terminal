@@ -116,10 +116,7 @@ async def run_update_worker():
                 
             try:
                 p1 = await redis.zcount("czlevel:update_queue", 10000000000, 19999999999)
-                p2 = await redis.zcount("czlevel:update_queue", 20000000000, 29999999999)
-                p3 = await redis.zcount("czlevel:update_queue", 30000000000, 39999999999)
-                total = p1 + p2 + p3
-                logger.info(f"执行 P1 任务: {target} (类型: {q_type}) | 当前剩余: P1={p1} (忽略队列还有: P2={p2}, P3={p3}, 汇总={total})")
+                logger.info(f"执行 P1 任务: {target} (类型: {q_type}) | 当前剩余 P1={p1}")
             except Exception:
                 logger.info(f"执行 P1 任务: {target} (类型: {q_type})")
 
@@ -135,17 +132,24 @@ async def run_update_worker():
                 await asyncio.sleep(0.1)
                 continue
 
-            # 检查1: 查数据库 + 业务防刷盾综合评估
+            # 检查1: 查数据库 + 业务防刷盾综合评估（轮询仅处理 0 级与 11 级）
             try:
                 user_record = await fetch_user_record_from_db(pool, target_sec_uid, target_display_id, target_user_id)
                 if user_record:
-                    shield_result = evaluate_business_shields(
-                        user_record, target, target_sec_uid, target_display_id,
-                        settings["enable_zero_level_shield"], settings["active_shield_days"]
-                    )
-                    if shield_result:
-                        logger.info(f"⏭️ [{target}] 触发本地拦截 ({shield_result['source']})，跳过联网更新")
+                    raw_level = user_record.get('raw_cz_level')
+                    if raw_level is not None and 1 <= raw_level <= 10:
+                        logger.info(f"⏭️ [{target}] 库内等级为 {raw_level}（非 0/11 级），跳过轮询更新")
                         skip_network = True
+                    else:
+                        shield_result = evaluate_business_shields(
+                            user_record, target, target_sec_uid, target_display_id,
+                            settings["enable_zero_level_shield"],
+                            settings["active_shield_days"],
+                            settings["inactive_api_shield_days"]
+                        )
+                        if shield_result:
+                            logger.info(f"⏭️ [{target}] 触发本地拦截 ({shield_result['source']})，跳过联网更新")
+                            skip_network = True
             except Exception as e:
                 logger.error(f"Worker 查库异常: {e}")
 

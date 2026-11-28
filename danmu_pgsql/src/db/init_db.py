@@ -60,7 +60,8 @@ async def init_tables(pool):
         fans_club_level SMALLINT DEFAULT 0,
         fans_club_icon VARCHAR(128),
         event_time TIMESTAMP,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        webcast_uid VARCHAR(128)
     );
     """
 
@@ -82,7 +83,8 @@ async def init_tables(pool):
         fans_club_level SMALLINT DEFAULT 0,
         fans_club_icon VARCHAR(128),
         send_time TIMESTAMP,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        webcast_uid VARCHAR(128)
     );
     """
 
@@ -211,6 +213,58 @@ async def init_tables(pool):
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """
+    dou_alias_map_ddl = """
+    CREATE TABLE IF NOT EXISTS dou_alias_map (
+        user_id VARCHAR(64) PRIMARY KEY,
+        dou_name VARCHAR(32) NOT NULL,
+        sec_uid VARCHAR(255) DEFAULT '',
+        display_id VARCHAR(128) DEFAULT '',
+        pay_grade SMALLINT DEFAULT 0,
+        cz_club_level SMALLINT DEFAULT 0,
+        source VARCHAR(32) DEFAULT 'club_scan',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    """
+
+    vip_watchlist_ddl = """
+    CREATE TABLE IF NOT EXISTS vip_mystery_watchlist (
+        user_id VARCHAR(64) PRIMARY KEY,
+        sec_uid VARCHAR(255) NOT NULL DEFAULT '',
+        display_id VARCHAR(128) DEFAULT '',
+        user_name VARCHAR(128) DEFAULT '',
+        pay_grade SMALLINT DEFAULT 0,
+        priority SMALLINT DEFAULT 50,
+        source VARCHAR(32) DEFAULT 'auto',
+        mystery_hits INTEGER DEFAULT 0,
+        is_pinned BOOLEAN DEFAULT FALSE,
+        is_active BOOLEAN DEFAULT TRUE,
+        last_mystery_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        note VARCHAR(255) DEFAULT '',
+        last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    """
+
+    pending_tracker_ddl = """
+    CREATE TABLE IF NOT EXISTS mystery_pending_tracker (
+        room_id VARCHAR(64) NOT NULL,
+        webcast_uid VARCHAR(128) NOT NULL,
+        anchor_id VARCHAR(64) DEFAULT '63871524957',
+        user_name VARCHAR(128) DEFAULT '',
+        pay_grade SMALLINT DEFAULT 0,
+        fans_club_level SMALLINT DEFAULT 0,
+        total_diamonds INTEGER DEFAULT 0,
+        status VARCHAR(16) DEFAULT 'pending',
+        check_count INTEGER DEFAULT 0,
+        last_checked_at TIMESTAMP,
+        last_result VARCHAR(255) DEFAULT '',
+        resolved_user_id VARCHAR(64) DEFAULT '',
+        resolved_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        expire_at TIMESTAMP DEFAULT (CURRENT_TIMESTAMP + INTERVAL '7 days'),
+        PRIMARY KEY (room_id, webcast_uid)
+    );
+    """
     try:
         async with pool.acquire() as conn:
             await conn.execute(ext_sql)
@@ -226,6 +280,9 @@ async def init_tables(pool):
             await conn.execute(site_qna_ddl)
             await conn.execute(settings_cookies_ddl)
             await conn.execute(high_level_fans_ddl)
+            await conn.execute(dou_alias_map_ddl)
+            await conn.execute(vip_watchlist_ddl)
+            await conn.execute(pending_tracker_ddl)
         logger.info("✅ 数据库表结构 (DDL) 创建完成")
     except Exception as e:
         logger.error(f"❌ 初始化数据库表失败: {e}")

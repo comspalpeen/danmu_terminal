@@ -80,18 +80,18 @@ export default function ToolsPage() {
                 <TabsList className="h-auto w-full rounded-2xl bg-muted/70 p-1 flex flex-wrap gap-1">
                   <TabsTrigger value="gift" className="py-2 flex-1">礼物导出</TabsTrigger>
                   <TabsTrigger value="spender" className="py-2 flex-1">消费导出</TabsTrigger>
-                  <TabsTrigger value="high_level" className="py-2 flex-1 data-[state=active]:bg-primary/15 data-[state=active]:text-primary">高等级雷达</TabsTrigger>
+                  <TabsTrigger value="high_level" className="py-2 flex-1">高等级雷达</TabsTrigger>
                 </TabsList>
 
-                <TabsContent value="gift" className="mt-5 space-y-4">
+                <TabsContent value="gift" forceMount className="mt-5 space-y-4 data-[state=inactive]:hidden">
                   <GiftPanel commonPayload={commonPayload} />
                 </TabsContent>
 
-                <TabsContent value="spender" className="mt-5 space-y-4">
+                <TabsContent value="spender" forceMount className="mt-5 space-y-4 data-[state=inactive]:hidden">
                   <SpenderPanel commonPayload={commonPayload} />
                 </TabsContent>
 
-                <TabsContent value="high_level" className="mt-5 space-y-4">
+                <TabsContent value="high_level" forceMount className="mt-5 space-y-4 data-[state=inactive]:hidden">
                   <RadarPanel {...radarState} />
                 </TabsContent>
               </Tabs>

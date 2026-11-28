@@ -190,3 +190,4 @@ class SystemSettings(BaseModel):
     enable_zero_level_shield: bool = True
     active_shield_days: int = 3
     enable_uid_network_fetch: bool = True
+    inactive_api_shield_days: int = 30

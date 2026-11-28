@@ -155,12 +155,14 @@ async def get_system_settings():
     shield_enable = await redis.get("setting:enable_zero_level_shield")
     shield_days = await redis.get("setting:active_shield_days")
     uid_fetch = await redis.get("setting:enable_uid_network_fetch") # 👈 新增读取
+    inactive_api_days = await redis.get("setting:inactive_api_shield_days")
     
     return {
         "single_api_switch": _to_int(single_api_switch, _to_int(legacy_api_switch, 1)),
         "enable_zero_level_shield": _to_bool(shield_enable, True),
         "active_shield_days": _to_int(shield_days, 3),
         "enable_uid_network_fetch": _to_bool(uid_fetch, True), # 👈 新增返回
+        "inactive_api_shield_days": _to_int(inactive_api_days, 30),
     }
 
 
@@ -175,6 +177,7 @@ async def update_system_settings(settings: SystemSettings):
     await redis.set("setting:enable_zero_level_shield", "1" if settings.enable_zero_level_shield else "0")
     await redis.set("setting:active_shield_days", str(settings.active_shield_days))
     # 👈 新增：写入布尔值为 1 或 0
-    await redis.set("setting:enable_uid_network_fetch", "1" if settings.enable_uid_network_fetch else "0") 
+    await redis.set("setting:enable_uid_network_fetch", "1" if settings.enable_uid_network_fetch else "0")
+    await redis.set("setting:inactive_api_shield_days", str(max(0, settings.inactive_api_shield_days)))
     
     return {"message": "系统核心配置已实时更新 ✅"}

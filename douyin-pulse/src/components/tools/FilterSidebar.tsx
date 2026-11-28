@@ -200,14 +200,14 @@ export default function FilterSidebar(props: FilterSidebarProps) {
               )}
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-4">
               <div className="space-y-2">
-                <label className="text-sm font-semibold text-foreground">开始时间</label>
-                <Input type="datetime-local" value={startTime} onChange={(event) => setStartTime(event.target.value)} />
+                <label className="text-sm font-semibold text-foreground">开始时间（精确到秒）</label>
+                <Input type="datetime-local" step={1} value={startTime} onChange={(event) => setStartTime(event.target.value)} />
               </div>
               <div className="space-y-2">
-                <label className="text-sm font-semibold text-foreground">结束时间</label>
-                <Input type="datetime-local" value={endTime} onChange={(event) => setEndTime(event.target.value)} />
+                <label className="text-sm font-semibold text-foreground">结束时间（精确到秒）</label>
+                <Input type="datetime-local" step={1} value={endTime} onChange={(event) => setEndTime(event.target.value)} />
               </div>
             </div>
 
