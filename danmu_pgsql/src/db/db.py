@@ -252,8 +252,8 @@ class AsyncPostgresHandler:
                                 is_mask_state 
                             )
             
-                        # 2. 收集专属房间活跃者 (依赖 anchor_id)
-                        if str(anchor_id) == TARGET_ANCHOR_ID:
+                        # 2. 收集专属房间活跃者 (依赖 anchor_id)，仅粉丝团等级 >= 1 写入 cz_fans
+                        if str(anchor_id) == TARGET_ANCHOR_ID and (current_cz_level or 0) >= 1:
                             existing_fan = raw_cz_fans.get(uid)
                             if existing_fan:
                                 current_cz_level = max(current_cz_level, existing_fan[1]) 
@@ -689,9 +689,9 @@ class AsyncPostgresHandler:
             except (ValueError, TypeError):
                 cached_level = -1
                 
-            # 使用 anchor_id 代替 web_rid 进行专属房间判断
-            is_cz_room = str(anchor_id) == TARGET_ANCHOR_ID or current_cz_level > 0
-            needs_cz_update = is_cz_room and (cached_level == -1 or current_cz_level > cached_level)
+            # 仅粉丝团等级 >= 1 才写入 cz_fans，不再写入 0 级路人
+            is_cz_room = str(anchor_id) == TARGET_ANCHOR_ID or (current_cz_level or 0) > 0
+            needs_cz_update = is_cz_room and (current_cz_level or 0) >= 1 and (cached_level == -1 or current_cz_level > cached_level)
             
             clean_avatar = extract_filename(user_info.get('avatar_url', ''))
             current_hash = self._get_user_fingerprint(
