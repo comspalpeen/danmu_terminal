@@ -285,7 +285,20 @@ async def fetch_sec_uid(session: AsyncSession, display_id: str, redis=None, forc
                 return "INVALID_PARAM"
             return "USER_NOT_FOUND" 
             
-        sec_uid = data.get("user_info", {}).get("sec_uid", "")
+        user_info = data.get("user_info") or {}
+        special_state = user_info.get("special_state_info") or {}
+        special_title = str(special_state.get("title") or "")
+        special_content = str(special_state.get("content") or "")
+        if (
+            special_state.get("special_state") == 1
+            or "注销" in special_title
+            or "注销" in special_content
+        ):
+            logger.info(f"⚠️ 获取 sec_uid 检测到账号已注销 [{display_id}]: {special_title or special_content}")
+            await add_to_blacklist(redis, BLACKLIST_INVALID_KEY, display_id)
+            return "USER_CANCELLED"
+
+        sec_uid = user_info.get("sec_uid", "")
         
         if sec_uid and redis:
             if force:
@@ -463,6 +476,30 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
             # 此时传入的可能是纯数字 display_id，优先通过低风险接口获取真实的 sec_uid
             converted_sec_uid = await fetch_sec_uid(session, target_display_id, redis, force=force)
             
+            if converted_sec_uid == "USER_CANCELLED":
+                # 若库中存在该 display_id 对应的 user_id，同步在 cz_fans 标记注销并等级归 0
+                cancelled_record = await fetch_user_record_from_db(pool, None, target_display_id, target_user_id)
+                eff_uid = str(target_user_id or (cancelled_record.get("user_id") if cancelled_record else "")).strip()
+                if eff_uid:
+                    try:
+                        async with pool.acquire() as conn:
+                            await conn.execute(MARK_CANCELLED_CZFANS_SQL, eff_uid)
+                        logger.info(f"🏷️ [注销标记] 用户 {eff_uid} ({target_display_id}) 已在 cz_fans 表中标记为注销且等级归 0")
+                    except Exception as e:
+                        logger.error(f"❌ 标记 cz_fans 注销状态失败 [{eff_uid}]: {e}")
+                final_res = {
+                    "user_id": eff_uid,
+                    "sec_uid": (cancelled_record.get("sec_uid") if cancelled_record else "") or "",
+                    "display_id": target_display_id,
+                    "nickname": (cancelled_record.get("user_name") if cancelled_record else "") or "注销账号",
+                    "avatar": build_avatar_url(cancelled_record.get("avatar_url", "") if cancelled_record else ""),
+                    "level": 0,
+                    "source": "api_cancelled",
+                    "passed": False,
+                }
+                await cache_czlevel_result(redis, final_res, {}, "", target_display_id)
+                return True, final_res
+
             if converted_sec_uid in ("USER_NOT_FOUND", "INVALID_PARAM"):
                 final_res = {
                     "user_id": "", "sec_uid": "", "display_id": target_display_id,
