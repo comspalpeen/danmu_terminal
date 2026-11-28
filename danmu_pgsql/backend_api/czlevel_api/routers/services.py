@@ -9,6 +9,11 @@ from backend_api.czlevel_api.metrics import metrics
 logger = logging.getLogger("CzLevelService")
 _push_buffer = asyncio.Queue()
 PID = os.getpid()
+
+QUEUE_TARGETS_KEY = "czlevel:update_queue:targets"
+QUEUE_UIDS_KEY = "czlevel:update_queue:uids"
+BLACKLIST_INVALID_KEY = "czlevel:blacklist:invalid_did"
+BLACKLIST_ZERO_KEY = "czlevel:blacklist:zero_level"
 def _to_text(value):
     if isinstance(value, bytes):
         return value.decode()
@@ -22,11 +27,11 @@ def _to_int(value, default: int) -> int:
         return int(text)
     except (TypeError, ValueError):
         return default
-async def enqueue_to_batch_buffer(target: str, current_level: int, q_type: str = ""):
+async def enqueue_to_batch_buffer(target: str, current_level: int, q_type: str = "", source_type: str = "targets"):
     """仅将数据快速塞入本地内存队列，非阻塞，极高吞吐"""
     if not target:
         return
-    await _push_buffer.put((target, current_level, q_type))
+    await _push_buffer.put((target, current_level, q_type, source_type))
 async def redis_batch_pusher_worker(get_redis_func, delay_seconds: float = 30.0, max_batch_size: int = 1000):
     logger.info("🚀 Redis 批量入队后台 Worker 已启动...")
     cooldown_seconds = 432000
@@ -59,15 +64,44 @@ async def redis_batch_pusher_worker(get_redis_func, delay_seconds: float = 30.0,
                 logger.error("❌ Worker 获取 Redis 连接失败")
                 continue
 
-            # 2. 去重 & 仅保留 P1（11级与0级），P2/P3 直接丢弃
+            # 2. 去重 & 仅保留 P1（11级与0级），按 targets / uids 分流（同目标 targets 优先）
             formatted_items = {}
-            for target, current_level, q_type in items:
+            for entry in items:
+                if len(entry) == 4:
+                    target, current_level, q_type, source_type = entry
+                else:
+                    target, current_level, q_type = entry
+                    source_type = "uids" if q_type == "uid" else "targets"
                 level_val = current_level if current_level is not None else 0
                 if level_val not in (0, 11):
                     continue
                 fmt_target = f"{q_type}:{target}" if q_type else target
-                # 同一次 Batch 如果有重复，保留最新的 current_level
-                formatted_items[fmt_target] = level_val
+                prev = formatted_items.get(fmt_target)
+                if prev and prev[1] == "targets" and source_type != "targets":
+                    source_type = "targets"
+                formatted_items[fmt_target] = (level_val, source_type)
+
+            if not formatted_items:
+                continue
+
+            # 2.5 过滤黑名单中的 did 任务，避免无效占锁与入队
+            did_entries = [
+                (fmt_t, fmt_t.split(":", 1)[1].strip().lower())
+                for fmt_t in formatted_items
+                if fmt_t.startswith("did:")
+            ]
+            blacklisted_fmt = set()
+            if did_entries:
+                bl_pipe = redis.pipeline()
+                for _, did_lower in did_entries:
+                    bl_pipe.zscore(BLACKLIST_INVALID_KEY, did_lower)
+                    bl_pipe.zscore(BLACKLIST_ZERO_KEY, did_lower)
+                bl_res = await bl_pipe.execute()
+                for idx, (fmt_t, _) in enumerate(did_entries):
+                    if bl_res[idx * 2] is not None or bl_res[idx * 2 + 1] is not None:
+                        blacklisted_fmt.add(fmt_t)
+                for fmt_t in blacklisted_fmt:
+                    formatted_items.pop(fmt_t, None)
 
             if not formatted_items:
                 continue
@@ -82,19 +116,32 @@ async def redis_batch_pusher_worker(get_redis_func, delay_seconds: float = 30.0,
 
             lock_results = await pipe.execute()
 
-            # 4. 筛选出成功抢到锁（未处于 10 天 cooldown 冷却期）的用户，批量 ZADD
-            zadd_mapping = {}
+            # 4. 筛选出成功抢到锁的用户，按来源分流写入不同队列
+            targets_mapping = {}
+            uids_mapping = {}
             now = int(time.time())
 
             for fmt_target, is_locked in zip(fmt_targets, lock_results):
-                if is_locked:  # SETNX 成功才入队（仅 P1）
-                    score = 10000000000 + now
-                    zadd_mapping[fmt_target] = score
+                if is_locked:
+                    _, source_type = formatted_items[fmt_target]
+                    if source_type == "targets":
+                        targets_mapping[fmt_target] = now
+                    else:
+                        uids_mapping[fmt_target] = now
 
             # 5. 批量打包一次性发送给 Redis ZADD
-            if zadd_mapping:
-                await redis.zadd("czlevel:update_queue", zadd_mapping, nx=True)
-                logger.info(f"✅ [Batch Worker] 成功推送 {len(zadd_mapping)} 条记录到 update_queue (忽略冷却中 {len(fmt_targets) - len(zadd_mapping)} 条)")
+            if targets_mapping or uids_mapping:
+                zpipe = redis.pipeline()
+                if targets_mapping:
+                    zpipe.zadd(QUEUE_TARGETS_KEY, targets_mapping, nx=True)
+                if uids_mapping:
+                    zpipe.zadd(QUEUE_UIDS_KEY, uids_mapping, nx=True)
+                await zpipe.execute()
+                pushed = len(targets_mapping) + len(uids_mapping)
+                logger.info(
+                    f"✅ [Batch Worker] 推送完成: targets={len(targets_mapping)}, uids={len(uids_mapping)} "
+                    f"(忽略冷却 {len(fmt_targets) - pushed}, 黑名单过滤 {len(blacklisted_fmt)})"
+                )
 
         except asyncio.CancelledError:
             logger.info("🛑 Redis Batch Worker 收到停止信号...")

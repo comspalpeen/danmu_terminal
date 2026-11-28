@@ -23,7 +23,10 @@ from backend_api.main_api.routers.single_czlevel_services import (
     fetch_user_record_from_db,
     get_dynamic_settings,         
     evaluate_business_shields,     
-    parse_query_target
+    parse_query_target,
+    check_blacklist_reason,
+    add_to_blacklist,
+    BLACKLIST_ZERO_KEY,
 )
 
 logging.basicConfig(
@@ -32,6 +35,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("AsyncWorker")
 PHONE_PATTERN = re.compile(r"^1[3-9]\d{9}$")
+QUEUE_TARGETS_KEY = "czlevel:update_queue:targets"
+QUEUE_UIDS_KEY = "czlevel:update_queue:uids"
 
 async def run_update_worker():
     logger.info("启动队列消费者 Worker...")
@@ -51,27 +56,25 @@ async def run_update_worker():
     while True:
         try:
             # ====================================================================
-            # 核心修改：只查 P1 分数段 (10000000000 ~ 19999999999) 
-            # 使用 zrevrangebyscore 按分数从大到小排列，拿第1个，实现“后到的优先”
+            # 队列分流：优先消费 targets 来源队列，targets 为空时再消费 uids 来源队列
+            # 使用 zrevrange 按分数（时间戳）从大到小取第 1 个，实现“后到的优先”
             # ====================================================================
-            tasks = await redis.zrevrangebyscore(
-                "czlevel:update_queue", 
-                max=19999999999, 
-                min=10000000000, 
-                start=0, 
-                num=1, 
-                withscores=True
-            )
-            
+            queue_source = "targets"
+            active_queue_key = QUEUE_TARGETS_KEY
+            tasks = await redis.zrevrange(QUEUE_TARGETS_KEY, 0, 0, withscores=True)
+            if not tasks:
+                queue_source = "uids"
+                active_queue_key = QUEUE_UIDS_KEY
+                tasks = await redis.zrevrange(QUEUE_UIDS_KEY, 0, 0, withscores=True)
+
             if not tasks:
                 await asyncio.sleep(5)
                 continue
-                
+
             target_bytes, score = tasks[0]
-            
-            # 由于查出来的任务没有自动从队列中移除，这里手动删除实现原子抢占
-            # 防止多个 Worker 拿到同一个任务
-            removed = await redis.zrem("czlevel:update_queue", target_bytes)
+
+            # 手动删除实现原子抢占，防止多个 Worker 拿到同一个任务
+            removed = await redis.zrem(active_queue_key, target_bytes)
             if not removed:
                 continue  # 被其他 Worker 抢走了，继续下一轮
             
@@ -106,6 +109,14 @@ async def run_update_worker():
                 await asyncio.sleep(0.01)
                 continue
 
+            # 🚫 过滤黑名单（仅针对 display_id）
+            if target_display_id:
+                bl_reason = await check_blacklist_reason(redis, target_display_id)
+                if bl_reason:
+                    logger.info(f"🚫 [黑名单拦截] 丢弃 [{queue_source}] 任务 {target_display_id} ({bl_reason})")
+                    await asyncio.sleep(0.01)
+                    continue
+
             # ====================================================================
             # 2. 检查过期与日志打印
             # ====================================================================
@@ -115,10 +126,11 @@ async def run_update_worker():
                 continue
                 
             try:
-                p1 = await redis.zcount("czlevel:update_queue", 10000000000, 19999999999)
-                logger.info(f"执行 P1 任务: {target} (类型: {q_type}) | 当前剩余 P1={p1}")
+                q_targets = await redis.zcard(QUEUE_TARGETS_KEY)
+                q_uids = await redis.zcard(QUEUE_UIDS_KEY)
+                logger.info(f"执行 [{queue_source}] 任务: {target} (类型: {q_type}) | 剩余 targets={q_targets}, uids={q_uids}")
             except Exception:
-                logger.info(f"执行 P1 任务: {target} (类型: {q_type})")
+                logger.info(f"执行 [{queue_source}] 任务: {target} (类型: {q_type})")
 
             # ====================================================================
             # 3. 核心业务与控制闸门
@@ -133,6 +145,7 @@ async def run_update_worker():
                 continue
 
             # 检查1: 查数据库 + 业务防刷盾综合评估（轮询仅处理 0 级与 11 级）
+            user_record = None
             try:
                 user_record = await fetch_user_record_from_db(pool, target_sec_uid, target_display_id, target_user_id)
                 if user_record:
@@ -175,11 +188,24 @@ async def run_update_worker():
             # ====================================================================
             # 4. 发起网络拉取
             # ====================================================================
-            success, _ = await execute_network_update(
+            success, res_data = await execute_network_update(
                 pool, redis, target_sec_uid, target_display_id, target_user_id
             )
             
             if success:
+                # 仅限 update_worker 的 targets 来源：联网查到未入库 0 级用户 -> 写入 0 级黑名单（不记 sec_uid，表中已有 0 级不拉黑）
+                already_in_czfans = bool(user_record and user_record.get('raw_cz_level') is not None)
+                if (
+                    queue_source == "targets"
+                    and not already_in_czfans
+                    and res_data
+                    and res_data.get("source") == "api_updated"
+                    and res_data.get("level", 0) == 0
+                ):
+                    bl_did = (target_display_id or res_data.get("display_id") or "").strip()
+                    if bl_did:
+                        await add_to_blacklist(redis, BLACKLIST_ZERO_KEY, bl_did)
+                        logger.info(f"🚫 [0级黑名单] 已将 targets 来源未入库 0 级抖音号加入黑名单: {bl_did}")
                 fail_count = 0 
                 await asyncio.sleep(15)
             else:

@@ -1,8 +1,13 @@
 import aiohttp
 import logging
+import time
 import orjson as json
 from datetime import datetime
 import re
+
+BLACKLIST_INVALID_KEY = "czlevel:blacklist:invalid_did"
+BLACKLIST_ZERO_KEY = "czlevel:blacklist:zero_level"
+BLACKLIST_MAX_SIZE = 200000
 from backend_api.common.utils import build_avatar_url, get_ttwid
 from backend_api.czlevel_api.routers.services import _to_int
 from curl_cffi.requests import AsyncSession
@@ -68,6 +73,49 @@ MARK_CANCELLED_CZFANS_SQL = """
         user_fans_club_status = 3,
         api_update_time       = CURRENT_TIMESTAMP;
 """
+
+async def add_to_blacklist(redis, key: str, display_id: str, max_size: int = BLACKLIST_MAX_SIZE):
+    did = str(display_id or "").strip().lower()
+    if not redis or not did:
+        return
+    try:
+        await redis.zadd(key, {did: int(time.time())})
+        card = await redis.zcard(key)
+        if card > max_size:
+            await redis.zremrangebyrank(key, 0, card - max_size - 1)
+    except Exception as e:
+        logger.error(f"❌ 写入黑名单异常 [{key}][{did}]: {e}")
+
+async def remove_from_blacklists(redis, display_id: str, remove_invalid: bool = True, remove_zero: bool = True):
+    did = str(display_id or "").strip().lower()
+    if not redis or not did:
+        return
+    try:
+        pipe = redis.pipeline()
+        if remove_invalid:
+            pipe.zrem(BLACKLIST_INVALID_KEY, did)
+        if remove_zero:
+            pipe.zrem(BLACKLIST_ZERO_KEY, did)
+        await pipe.execute()
+    except Exception as e:
+        logger.error(f"❌ 移除黑名单异常 [{did}]: {e}")
+
+async def check_blacklist_reason(redis, display_id: str):
+    did = str(display_id or "").strip().lower()
+    if not redis or not did:
+        return None
+    try:
+        pipe = redis.pipeline()
+        pipe.zscore(BLACKLIST_INVALID_KEY, did)
+        pipe.zscore(BLACKLIST_ZERO_KEY, did)
+        is_invalid, is_zero = await pipe.execute()
+        if is_invalid is not None:
+            return "blacklist_invalid_did"
+        if is_zero is not None:
+            return "blacklist_zero_level"
+    except Exception as e:
+        logger.error(f"❌ 检查黑名单异常 [{did}]: {e}")
+    return None
 
 def parse_query_target(query_str: str):
     sec_uid_match = re.search(r'(?:user/|sec_uid=)?(MS4wLjABAAAA[A-Za-z0-9_\-]+)', query_str)
@@ -228,13 +276,20 @@ async def fetch_sec_uid(session: AsyncSession, display_id: str, redis=None, forc
             return ""
 
         data = resp.json()
-        if data.get("status_code", 0) != 0:
-            logger.info(f"获取 sec_uid 失败 [{display_id}]: {data.get('status_msg')}")
+        status_code = data.get("status_code", 0)
+        if status_code != 0:
+            status_msg = str(data.get("status_msg") or "")
+            logger.info(f"获取 sec_uid 失败 [{display_id}]: status_code={status_code}, msg={status_msg}")
+            if status_code == 5 or "参数不合法" in status_msg:
+                await add_to_blacklist(redis, BLACKLIST_INVALID_KEY, display_id)
+                return "INVALID_PARAM"
             return "USER_NOT_FOUND" 
             
         sec_uid = data.get("user_info", {}).get("sec_uid", "")
         
         if sec_uid and redis:
+            if force:
+                await remove_from_blacklists(redis, display_id, remove_invalid=True, remove_zero=False)
             try: 
                 await redis.setex(cache_key, 21600, sec_uid)
             except Exception as e:
@@ -408,11 +463,12 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
             # 此时传入的可能是纯数字 display_id，优先通过低风险接口获取真实的 sec_uid
             converted_sec_uid = await fetch_sec_uid(session, target_display_id, redis, force=force)
             
-            if converted_sec_uid == "USER_NOT_FOUND":
+            if converted_sec_uid in ("USER_NOT_FOUND", "INVALID_PARAM"):
                 final_res = {
                     "user_id": "", "sec_uid": "", "display_id": target_display_id,
                     "nickname": "查无此人", "avatar": "", "level": 0,
-                    "source": "api_not_found", "passed": False,
+                    "source": "api_invalid_param" if converted_sec_uid == "INVALID_PARAM" else "api_not_found",
+                    "passed": False,
                 }
                 await cache_czlevel_result(redis, final_res, {}, "", target_display_id)
                 return True, final_res
@@ -534,6 +590,13 @@ async def execute_network_update(pool, redis, target_sec_uid: str, target_displa
             await upsert_user_data(pool, latest_data, target_display_id)
         elif latest_data.get('display_id'):
             await update_display_id_in_db(pool, latest_data['display_id'], target_sec_uid)
+
+        # 强制更新若查出等级 >= 1，自动从黑名单移出
+        if force and final_level >= 1 and redis:
+            if target_display_id:
+                await remove_from_blacklists(redis, target_display_id)
+            if latest_data.get('display_id') and latest_data.get('display_id') != target_display_id:
+                await remove_from_blacklists(redis, latest_data['display_id'])
 
         final_res = {
             "user_id": str(latest_data.get('user_id') or target_user_id),

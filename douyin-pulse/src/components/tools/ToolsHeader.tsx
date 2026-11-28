@@ -1,12 +1,16 @@
 import { useRouter } from 'next/navigation';
 import { ArrowLeft, Wrench } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import ThemeSwitcher from '@/components/ThemeSwitcher';
 
 export default function ToolsHeader() {
   const router = useRouter();
   return (
-    <header className="relative overflow-hidden rounded-[2rem] border border-primary/20 bg-card/80 px-5 py-6 shadow-[0_20px_60px_rgba(0,0,0,0.15)] backdrop-blur md:px-8">
-      <div className="absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(18,57,85,0.22),transparent_40%),linear-gradient(135deg,rgba(255,255,255,0.05),transparent)]" />
+    <header
+      data-slot="card"
+      className="relative overflow-hidden border border-primary/20 bg-card/85 px-5 py-6 backdrop-blur transition-colors duration-500 md:px-8"
+    >
+      <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-primary/10 via-transparent to-accent/5" />
       <div className="relative flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
         <div className="space-y-3">
           <div className="inline-flex items-center gap-2 rounded-full border border-primary/30 bg-primary/10 px-3 py-1 text-xs font-semibold tracking-[0.24em] text-primary uppercase">
@@ -17,7 +21,8 @@ export default function ToolsHeader() {
             <p className="mt-2 max-w-2xl text-sm leading-7 text-muted-foreground md:text-base">囊括场次筛选导出与全网高等级粉丝动态捕获系统。</p>
           </div>
         </div>
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <ThemeSwitcher />
           <Button variant="outline" onClick={() => router.push('/')}>
             <ArrowLeft className="h-4 w-4" /> 返回首页
           </Button>

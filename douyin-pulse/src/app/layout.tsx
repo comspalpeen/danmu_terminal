@@ -1,7 +1,8 @@
 import type { Metadata } from 'next';
 import { Inter, Share_Tech_Mono, Nunito } from 'next/font/google';
 import './globals.css';
-import QueryProvider from '@/components/query-provider'; 
+import QueryProvider from '@/components/query-provider';
+import ThemeSync from '@/components/ThemeSync';
 
 const inter = Inter({ subsets: ['latin'], variable: '--font-sans' });
 const techMono = Share_Tech_Mono({ weight: '400', subsets: ['latin'], variable: '--font-mono' });
@@ -33,6 +34,7 @@ export default function RootLayout({
             `,
           }}
         />
+        <ThemeSync />
         <QueryProvider>
           {children}
         </QueryProvider>

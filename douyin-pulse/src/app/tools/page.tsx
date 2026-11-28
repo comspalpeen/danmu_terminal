@@ -2,6 +2,7 @@
 
 import { useState, useMemo, useEffect } from 'react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import ToolsHeader from '@/components/tools/ToolsHeader';
 import FilterSidebar from '@/components/tools/FilterSidebar';
 import GiftPanel from '@/components/tools/GiftPanel';
@@ -49,7 +50,7 @@ export default function ToolsPage() {
   };
 
   return (
-    <main className="min-h-screen bg-background text-foreground p-4 md:p-8 selection:bg-primary selection:text-primary-foreground">
+    <main className="min-h-screen text-foreground p-4 md:p-8 selection:bg-primary selection:text-primary-foreground transition-colors duration-500">
       <div className="mx-auto max-w-6xl space-y-6">
         
         <ToolsHeader />
@@ -71,11 +72,11 @@ export default function ToolsPage() {
             setEndTime={setEndTime}
             applyRoomTime={applyRoomTime}
           />
-          <div className="border-primary/15 bg-card/85 py-4 rounded-xl shadow-sm">
-            <div className="px-6 space-y-2">
-              <h2 className="text-xl font-black tracking-tight">操作面板</h2>
-            </div>
-            <div className="p-6 space-y-6">
+          <Card className="border-primary/15 bg-card/85 py-4">
+            <CardHeader className="space-y-2">
+              <CardTitle className="text-xl font-black tracking-tight">操作面板</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-6">
               <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as ToolTab)}>
                 <TabsList className="h-auto w-full rounded-2xl bg-muted/70 p-1 flex flex-wrap gap-1">
                   <TabsTrigger value="gift" className="py-2 flex-1">礼物导出</TabsTrigger>
@@ -95,8 +96,8 @@ export default function ToolsPage() {
                   <RadarPanel {...radarState} />
                 </TabsContent>
               </Tabs>
-            </div>
-          </div>
+            </CardContent>
+          </Card>
         </div>
       </div>
     </main>

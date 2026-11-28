@@ -11,7 +11,8 @@ from backend_api.main_api.routers.single_czlevel_services import (
     fetch_user_record_from_db,
     evaluate_business_shields,
     execute_network_update,
-    parse_query_target
+    parse_query_target,
+    check_blacklist_reason
 )
 
 logger = logging.getLogger("MainAPI_CzLevel")
@@ -94,6 +95,22 @@ async def check_cz_level(request: Request, display_id: str = Query(None), force:
                 "avatar": build_avatar_url(user_record['avatar_url']) if user_record else "", "level": eff_level,
                 "source": "database_only", "passed": eff_level >= 12,
             }
+
+        # 黑名单拦截（仅针对非强制单次查询联网）
+        if redis and target_display_id:
+            bl_reason = await check_blacklist_reason(redis, target_display_id)
+            if bl_reason:
+                raw_level = user_record['raw_cz_level'] if user_record and user_record.get('raw_cz_level') is not None else 0
+                return {
+                    "user_id": target_user_id,
+                    "sec_uid": (user_record['sec_uid'] if user_record else "") or (target_sec_uid or ""),
+                    "display_id": target_display_id or query_str,
+                    "nickname": user_record['user_name'] if user_record else "查无此人",
+                    "avatar": build_avatar_url(user_record['avatar_url']) if user_record else "",
+                    "level": raw_level,
+                    "source": bl_reason,
+                    "passed": raw_level >= 12,
+                }
 
         # ==========================================
         # 之前修复过的 Redis 缓存读取逻辑

@@ -9,17 +9,7 @@ const ThemeSwitcher = () => {
   const [theme, setTheme] = useState<Theme>('tactical');
   const [mounted, setMounted] = useState(false);
 
-  // 初始化时从本地存储读取主题
-  useEffect(() => {
-    setMounted(true);
-    const savedTheme = localStorage.getItem('app-theme') as Theme;
-    if (savedTheme) {
-      setTheme(savedTheme);
-      applyTheme(savedTheme);
-    }
-  }, []);
-
-  const applyTheme = (newTheme: Theme) => {
+  const applyTheme = (newTheme: Theme, broadcast = true) => {
     const root = document.documentElement;
     if (newTheme === 'pink') {
       root.classList.add('theme-pink');
@@ -27,7 +17,33 @@ const ThemeSwitcher = () => {
       root.classList.remove('theme-pink');
     }
     localStorage.setItem('app-theme', newTheme);
+    if (broadcast) {
+      window.dispatchEvent(new Event('app-theme-change'));
+    }
   };
+
+  // 初始化时从本地存储读取主题，并监听跨标签页主题切换
+  useEffect(() => {
+    setMounted(true);
+    const readTheme = (): Theme => (localStorage.getItem('app-theme') === 'pink' ? 'pink' : 'tactical');
+    const savedTheme = readTheme();
+    setTheme(savedTheme);
+    applyTheme(savedTheme, false);
+
+    const onSync = () => {
+      const latest = readTheme();
+      setTheme(latest);
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (!e.key || e.key === 'app-theme') onSync();
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('app-theme-change', onSync);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('app-theme-change', onSync);
+    };
+  }, []);
 
   const toggleTheme = () => {
     const newTheme = theme === 'tactical' ? 'pink' : 'tactical';
