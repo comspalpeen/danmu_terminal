@@ -182,7 +182,7 @@ async def sync_recent_pending_from_gifts(pool, min_diamonds: int) -> int:
                     pay_grade, fans_club_level, total_diamonds,
                     status, created_at, expire_at
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $8 + INTERVAL '7 days')
+                VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8::timestamp, $8::timestamp + INTERVAL '7 days')
                 ON CONFLICT (room_id, webcast_uid) DO UPDATE SET
                     user_name = CASE WHEN EXCLUDED.user_name != '' THEN EXCLUDED.user_name ELSE mystery_pending_tracker.user_name END,
                     pay_grade = GREATEST(mystery_pending_tracker.pay_grade, EXCLUDED.pay_grade),
