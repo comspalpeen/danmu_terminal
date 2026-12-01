@@ -368,11 +368,12 @@ async def run_tracker(args):
             targets = await conn.fetch(
                 """
                 SELECT t.room_id, t.webcast_uid, t.anchor_id,
-                       COALESCE(NULLIF(r.sec_uid, ''), '') AS sec_anchor_id,
+                       COALESCE(NULLIF(r.sec_uid, ''), NULLIF(a.sec_uid, ''), '') AS sec_anchor_id,
                        t.user_name, t.pay_grade, t.fans_club_level,
                        t.total_diamonds, t.check_count, t.last_checked_at
                 FROM mystery_pending_tracker t
                 LEFT JOIN rooms r ON t.room_id = r.room_id
+                LEFT JOIN authors a ON t.anchor_id = a.uid
                 WHERE t.status = 'pending'
                   AND t.expire_at > CURRENT_TIMESTAMP
                   AND t.total_diamonds >= $1

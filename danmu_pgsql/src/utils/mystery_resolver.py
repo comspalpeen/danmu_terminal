@@ -10,7 +10,7 @@ import aiohttp
 import orjson
 from curl_cffi.requests import AsyncSession
 
-from config import TARGET_ANCHOR_ID, MYSTERY_VIP_ANCHOR_IDS
+from config import TARGET_ANCHOR_ID, MYSTERY_VIP_ANCHOR_IDS, ENABLE_VIP_PROFILE_PREWARM
 from src.db.redis_client import get_redis
 from src.utils.fetcher_utils import extract_filename, get_global_ttwid
 
@@ -449,7 +449,7 @@ class MysteryManResolver:
                             total_diamonds=cum_d,
                         ))
 
-                if is_main_cz and effective_cz_level >= 16 and webcast_uid not in self._sniped_wuids.get(room_id, set()):
+                if ENABLE_VIP_PROFILE_PREWARM and is_main_cz and effective_cz_level >= 16 and webcast_uid not in self._sniped_wuids.get(room_id, set()):
                     self._sniped_wuids.setdefault(room_id, set()).add(webcast_uid)
                     self._spawn_bg(self._enqueue_l4_snipe(
                         room_id=room_id,
@@ -718,14 +718,16 @@ class MysteryManResolver:
         self._room_workers[room_id] = worker_state
 
         seats_task = asyncio.create_task(self._paygrade_seats_poller(room_id))
-        profile_task = asyncio.create_task(self._profile_worker(room_id))
-        prewarm_task = asyncio.create_task(self._enqueue_tier1_prewarm(room_id))
-        worker_state["tasks"] = [seats_task, profile_task, prewarm_task]
+        tasks = [seats_task]
+        if ENABLE_VIP_PROFILE_PREWARM:
+            tasks.append(asyncio.create_task(self._profile_worker(room_id)))
+            tasks.append(asyncio.create_task(self._enqueue_tier1_prewarm(room_id)))
+        worker_state["tasks"] = tasks
 
-        mode_desc = "完整VIP(含16级L4狙击)" if self.is_main_cz(anchor_id) else "基础VIP(预热+榜单+脱衣回溯)"
+        prewarm_note = "精兵池慢速预热(已开启)" if ENABLE_VIP_PROFILE_PREWARM else "正向预热已关闭(保留watchlist)"
         logger.info(
-            f"🛡️ [VIP守护启动] anchor={anchor_id} room={room_id} [{mode_desc}] | "
-            f"已挂载: paygrade_seats(3min) + 精兵惯犯池慢速预热(10-15s)"
+            f"🛡️ [VIP守护启动] anchor={anchor_id} room={room_id} | "
+            f"已挂载: paygrade_seats(3min) + L1脱衣回溯 + >=3000钻下播追踪 | {prewarm_note}"
         )
 
     async def on_vip_room_stop(self, room_id: str):
@@ -1074,12 +1076,17 @@ class MysteryManResolver:
                             ))
                     else:
                         consecutive_failures += 1
-                        if consecutive_failures >= 3:
+                        if consecutive_failures == 3:
                             logger.warning(
                                 f"[VIP预热] 连续 {consecutive_failures} 次未获取到 webcast_uid，刷新 ttwid 并退避"
                             )
                             await get_global_ttwid(force_refresh=True)
-                            await asyncio.sleep(min(15 * consecutive_failures, 90))
+                            await asyncio.sleep(30)
+                        elif consecutive_failures >= 6:
+                            logger.warning(
+                                f"🛑 [VIP预热] room={room_id} 连续 {consecutive_failures} 次返回空 webcast_uid，自动中止本场预热"
+                            )
+                            break
 
                     if queried_count > 0 and queried_count % 100 == 0:
                         logger.info(

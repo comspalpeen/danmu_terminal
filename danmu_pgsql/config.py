@@ -15,3 +15,6 @@ _raw_mystery_vips = os.environ.get("MYSTERY_VIP_ANCHOR_IDS", f"{TARGET_ANCHOR_ID
 MYSTERY_VIP_ANCHOR_IDS = {uid.strip() for uid in _raw_mystery_vips.split(",") if uid.strip()}
 if TARGET_ANCHOR_ID:
     MYSTERY_VIP_ANCHOR_IDS.add(str(TARGET_ANCHOR_ID))
+
+# 是否启用开播正向预热 / L4 profile 探测 (抖音已将正向 profile 响应中的 webcast_uid 脱敏为空，默认关闭，保留 watchlist 表)
+ENABLE_VIP_PROFILE_PREWARM = os.environ.get("ENABLE_VIP_PROFILE_PREWARM", "0").strip().lower() in {"1", "true", "yes", "on"}
