@@ -921,3 +921,14 @@ message EmojiChatMessage {
   Common common = 1;
   User user = 2;
 }
+message AtmosphereEffectMessage {
+      Common common = 1;
+      uint64 asset_id = 2;
+      uint64 partner_asset_id = 3;
+      uint64 priority = 4;
+      int32 action = 5;
+      string scene = 6;
+      uint64 end_time = 7;
+      string actvity_information = 8;
+      uint64 partner_hotsoon_asset_id = 9;
+    }
